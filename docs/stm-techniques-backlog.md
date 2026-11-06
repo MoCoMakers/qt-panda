@@ -12,7 +12,7 @@
 |---|---|---|---|
 | Drift measurement by image cross-correlation | Register consecutive images to measure lateral drift | Our D/F sections do exactly this | rediscovered |
 | Atom / feature tracking | Lock the tip laterally onto a surface feature with a small modulation and a feedback loop, so drift is followed in real time | The real-time version of our "stage tracking" | not yet |
-| Drift compensation (feed-forward) | Measure drift velocity, then apply a continuous X/Y (and Z) offset ramp | Our proposed tracker's correct mode | partial (designed) |
+| Drift compensation (feed-forward) | Measure drift velocity, then apply a continuous X/Y (and Z) offset ramp | Our proposed tracker's correct mode: D63 (experimental, off by default, rate changes only between frames) | partial (designed) |
 | Piezo creep compensation | Model the logarithmic creep after offset or size changes; settle or pre-compensate | Offset moves and scan restarts caused jumps on Oct 22 | not yet |
 | Hysteresis / nonlinearity correction | Open-loop correction models, or closed-loop scanners with position sensors | Up/down-sweep offset (~1 nm) and trace/retrace mismatch | partial (measured, not corrected) |
 | Settling time after approach / large moves | Wait for thermal and mechanical relaxation before imaging | The Oct 22 drift was 4 nm/min right after a crash and motor moves | partial (habit, not measured) |

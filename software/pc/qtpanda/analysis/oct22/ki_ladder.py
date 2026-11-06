@@ -109,25 +109,15 @@ def live_noise(n=400):
 
 
 # ---------------------------------------------------------------- analysis
-FH = struct.Struct('<BdHH')
-RH = struct.Struct('<BdHHII')
+RH = struct.Struct('<BdHHII')                 # raw ISR capture blocks (.raw)
 
 
 def read_lines(path, t0, t1):
-    rows = []
-    with open(path, "rb") as f:
-        while True:
-            h = f.read(FH.size)
-            if len(h) < FH.size:
-                break
-            m, t, ln, n = FH.unpack(h)
-            p = f.read(8 * n)
-            if len(p) < 8 * n:
-                break
-            if t0 <= t <= t1:
-                rows.append((t, ln, np.frombuffer(p[:4*n], '<i4').astype(float),
-                             np.frombuffer(p[4*n:], '<i4').astype(float)))
-    return rows
+    """Lines in [t0, t1] from a .frames file of any version ('F' and FW 5.7 'G', audit P7)."""
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+    import frame_logger
+    return [(t, ln, z.astype(float), e.astype(float))
+            for t, ln, z, e in frame_logger.read_frames(path) if t0 <= t <= t1]
 
 
 def level(a):

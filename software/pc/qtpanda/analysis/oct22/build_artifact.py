@@ -1,12 +1,19 @@
 """Turn the single-file Oct 22 report into a publishable artifact folder (local copy kept in the
 day folder): index.html (report + roadmap at the bottom), figs/*.png, live_trail.gif, mound.html,
 and REPORT-TEXT.md (plain-text extract for future sessions)."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, re, base64, html, hashlib
 HERE = os.path.dirname(os.path.abspath(__file__))
-DAY = "C:/Users/enact/Projects/qt-panda/TeamUpdate/data/2026-Oct-22"
+DAY = (data_paths.DATA_ROOT + "/2026-Oct-22")
 OUT = os.path.join(DAY, "report"); os.makedirs(os.path.join(OUT, "figs"), exist_ok=True)
 src = open(os.path.join(DAY, "MORPHOLOGY-2026-10-22.html"), encoding="utf-8").read()
-road = open("C:/Users/enact/Projects/qt-panda/docs/test-plans/roadmap.html", encoding="utf-8").read()
+road = open((_REPO + "/docs/test-plans/roadmap.html"), encoding="utf-8").read()
 
 # ---- figures out of data URIs
 n = [0]; seen = {}

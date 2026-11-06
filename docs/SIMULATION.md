@@ -82,7 +82,7 @@ Until this is fixed, simulated **Z-only** images look better than real ones. The
 
 `compare_paths.py`, `compare_extra.py`. Truths: Sep 24 #1808 error channel and synthetic. 14 nm window, 49.8 s per frame (pairs 99.6 s). Full results and images are in the viewer.
 
-- **With the full reconstruction and calibrated positions, every path reaches ~0.99 on #1808.** Path choice then matters for smoothness, streaks and drift sensing, not for accuracy.
+- **With the full reconstruction and calibrated positions, every path reaches ~0.99 on #1808.** Path choice then matters for smoothness, streaks and drift sensing, not for accuracy. *Condition (RV6, 2026-10-25, see §5.4): with the fitted relief and Oct 22 tilt this holds at ≤ 10 Hz with a ~2 nA setpoint, not at 30 Hz.*
 - **Smoothness:** curved paths put ~100× less drive energy near 158.7 Hz and have 6–60× lower peak acceleration.
 - **Coverage:** centre-return loops, spokes and rose leave 13–27% of the area unvisited.
 - **Speed confound:** at equal time, slower paths look better under the old Z-only method. Always compare at matched tip speed.
@@ -143,6 +143,17 @@ By eye, the default raster's rebuild of #1808 matches the truth, including step 
 | 12% | 0.706 | 0.996 |
 
 Even at 1% hysteresis, commanded positions lose ~13 points: the rest comes from the modelled lateral **dynamics** (158.7 Hz resonance applied laterally, 3 kHz amplifier lag), which are themselves assumptions. So the calibration lever is 13–29 points depending on hysteresis and lateral dynamics. Both need measuring (HY bench, lateral resonance and amplifier response). With actual positions known, the result is insensitive to hysteresis (0.994–0.996).
+
+## 5.4 Re-run in the corrected regime (RV6, 2026-10-25)
+
+`analysis/revalidation/rv6_sim.py`, `rv6b_paths.py`; full tables in `analysis/revalidation/REVALIDATION.md`. Truth: synthetic with relief ×2 (study fit, A14, step kept at 2.35 Å) plus Oct 22 tilt (D48); Z gain is the placeholder.
+
+- **Settings decide fidelity.** Combined-height correlation (raster): ≥ 0.99 at 2 Hz with KIGA 4.6 (any setpoint 200-2000 pA) or 10 Hz / 4.6 / 2000 pA; 0.88 at 10 Hz / 500 pA (old regime 0.991); ≤ 0.84 at 30 Hz.
+- **Paths:** at 10 Hz / 4.6 / 2 nA all paths 0.991-0.999; at 2 Hz all ≥ 0.999; at 30 Hz 0.95-0.99, loops / spokes / spirals ahead of raster. Coverage gaps of loops, spokes, rose unchanged.
+- **Z alone** drops to 0.31-0.69 at 30 Hz: the combined estimate is required at speed.
+- **Tilt vs Z-drift split** out of range underestimates Z drift ~18% and loses the X tilt.
+- **Au(111) lattice** resolvable at 8 and 14 nm (256 px), not at 30 nm.
+- **Bench:** image at ≤ 10 Hz with setpoint ~1-2 nA, reference frames at 2 Hz, lattice calibration at ≤ 14 nm.
 
 ## 6 · Common practice in simulation, and how we apply it
 

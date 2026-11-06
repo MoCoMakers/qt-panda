@@ -29,9 +29,12 @@ def _row_align(arr, method):
 
 def _sweep_residual(D, U, maxshift=32):
     """Return (dx, dy, r): the shift such that U[row+dy, col+dx] best
-    matches D[row, col] — i.e. the drift-corr spin-box increment that would
+    matches D[row, col] — i.e. the up/down calibration increment that would
     align the down-sweep image U onto the up-sweep image D — plus the
-    correlation r at that shift.  Separable search, wrap edges tolerated."""
+    correlation r at that shift.  Separable search, wrap edges tolerated.
+    Empty pixels (NaN: edge columns left by the calibration, D64) count as the mean."""
+    D = np.where(np.isfinite(D), D, np.nanmean(D) if np.isfinite(D).any() else 0.0)
+    U = np.where(np.isfinite(U), U, np.nanmean(U) if np.isfinite(U).any() else 0.0)
     Dm = D - D.mean()
     def score(A):
         Am = A - A.mean()
@@ -83,7 +86,7 @@ class SweepSnapshotWindow(QWidget):
             vb.addItem(img)
             self._vbs[key], self._imgs[key] = vb, img
         self._lbl_rec = glw.addLabel(
-            "Recommended drift corr: waiting for a full cycle…",
+            "Recommended up/down calibration: waiting for a full cycle…",
             row=2, col=0, colspan=2)
         self.last_rec = None
 
@@ -92,7 +95,7 @@ class SweepSnapshotWindow(QWidget):
         setting + measured residual between the two panels)."""
         self.last_rec = (dx, dy, r)
         self._lbl_rec.setText(
-            f"Recommended drift corr:  X = {dx}   Y = {dy}   "
+            f"Recommended up/down calibration:  X = {dx}   Y = {dy}   "
             f"(match r={r:.2f})")
 
     def take(self, key, arr, levels, lut):
@@ -128,6 +131,7 @@ class LiveRaster(QWidget):
     """
 
     scanOffsetRequested = Signal(float, float)  # (xo_nm, yo_nm)
+    updownChanged = Signal(dict)                # up/down calibration block (D64)
 
     # Firmware logTable scale: logTable[a] = round(ln(a+1) * LOG_K); the err
     # channel is (setpointLog - logTable[|adc|]) averaged per pixel, so it is
@@ -145,6 +149,25 @@ class LiveRaster(QWidget):
         self._scan_size_nm = 160.0
         self._xo_nm        = 0.0
         self._yo_nm        = 0.0
+        # Scan path transform (FW 5.7 SROT, scan_paths.transform): the raster
+        # image is in the scan frame, the firmware adds XOFS/YOFS after the
+        # rotation, in the stage frame (A12).  Q15 like the firmware.
+        self._rot_cs = (1.0, 0.0)
+        self._rot_swap = False
+        # Non-raster view (set_external_images): the image is gridded on the
+        # transformed (stage-frame) positions and spans _ext_span x scan size.
+        self._ext_mode = False
+        self._ext_span = 1.0
+        self._ext_frame = None
+        self._last_ext_autolevel = 0.0
+
+        # Display repaint scheduling (A9): see _request_repaint.
+        self._last_repaint = 0.0
+        self._next_repaint = 0.0
+        from PySide6.QtCore import QTimer
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.timeout.connect(self._repaint_now)
 
         self._settings = settings_store.settings()
 
@@ -175,12 +198,16 @@ class LiveRaster(QWidget):
 
         self._snap_win = None
 
-        # Up/down sweep drift correction (display-time, pixels): down-sweep
-        # lines (second half of the Y-cycle) are shifted by (-dx, -dy) onto the
-        # up sweep's frame of reference before painting.  0/0 = verbatim, no correction.
-        # Raw .frames on disk are never touched.  Persisted in QSettings.
+        # Up/down calibration (D64): down-sweep lines (second half of the Y-cycle) are
+        # placed by (-dx, -dy) into the up sweep's frame of reference (no wrap-around).  It
+        # absorbs the repeatable scanner distortion between Y directions and is recorded with
+        # every recording (sidecar updown_cal), so replay and the drift tools use the same
+        # frame.  Raw .frames are never touched.  Values and the on/off switch persist (ini
+        # keys drift_corr_x/y kept from the older name, plus updown_cal_on).
         self._drift_dx = int(self._settings.value("drift_corr_x", 0))
         self._drift_dy = int(self._settings.value("drift_corr_y", -4))
+        self._updown_on = str(self._settings.value("updown_cal_on", "true")).lower() == "true"
+        self._updown_set_at = self._settings.value("updown_cal_set_at", None)
 
         self._build_ui()
 
@@ -268,6 +295,15 @@ class LiveRaster(QWidget):
         self._chk_peaks.setChecked(self._peaks_bright)
         self._chk_peaks.toggled.connect(self._peaks_changed)
         bar.addWidget(self._chk_peaks)
+        # Sample tilt (D48): almost every sample sits at a slight slope that
+        # dominates the contrast; levelling is display only (shared with replay).
+        self._chk_plane = QCheckBox("Plane level")
+        self._chk_plane.setToolTip(
+            "Subtract the fitted sample tilt from the displayed Z/Err (display "
+            "only; data and recordings stay raw).  Same option as replay.")
+        self._chk_plane.setChecked(self._settings.value("plane_level_on", "false") == "true")
+        self._chk_plane.toggled.connect(self._plane_changed)
+        bar.addWidget(self._chk_plane)
         self._cmb_rowalign = QComboBox()
         self._cmb_rowalign.addItems(ROW_ALIGN_METHODS)
         self._cmb_rowalign.setCurrentText(
@@ -279,21 +315,33 @@ class LiveRaster(QWidget):
         self._cmb_rowalign.currentTextChanged.connect(
             self._row_align_changed)
 
-        bar.addWidget(QLabel("Drift corr X:"))
+        # Up/down calibration (D64; formerly "Drift corr"): places the down sweeps in the up
+        # sweep's frame.  Never moves the tip; real drift tracking is G-ST2 (D63).
+        self._chk_updown = QCheckBox("Up/down calibration")
+        self._chk_updown.setChecked(self._updown_on)
+        self._chk_updown.setToolTip(
+            "On: down-sweep lines are placed into the up sweep's frame by the X/Y values "
+            "(the repeatable scanner distortion between the two Y directions).  Recorded "
+            "with every recording; replay and the drift tools use the same value.  Off: "
+            "down sweeps are shown unplaced.  The tip never moves.")
+        self._chk_updown.toggled.connect(self._set_drift)
+        bar.addWidget(self._chk_updown)
+        bar.addWidget(QLabel("X:"))
         self._sb_drift_x = QSpinBox()
         self._sb_drift_x.setRange(-128, 128)
         self._sb_drift_x.setValue(self._drift_dx)
         self._sb_drift_x.setToolTip(
-            "Shift down-sweep lines (second half of each Y-cycle) this many "
-            "pixels along the fast axis to align them with the up sweep (0 = off)")
+            "Up/down calibration, fast axis: down-sweep content moves this many columns "
+            "to sit on the up sweep; vacated edge columns stay empty.  Compare Sweeps "
+            "shows the recommended value")
         bar.addWidget(self._sb_drift_x)
         bar.addWidget(QLabel("Y:"))
         self._sb_drift_y = QSpinBox()
         self._sb_drift_y.setRange(-128, 128)
         self._sb_drift_y.setValue(self._drift_dy)
         self._sb_drift_y.setToolTip(
-            "Shift down-sweep lines this many rows to align them with the "
-            "up sweep (0 = off)")
+            "Up/down calibration, slow axis: down-sweep content moves this many rows "
+            "to sit on the up sweep")
         bar.addWidget(self._sb_drift_y)
         for sb in (self._sb_drift_x, self._sb_drift_y):
             sb.valueChanged.connect(self._set_drift)
@@ -398,6 +446,16 @@ class LiveRaster(QWidget):
         self._xo_nm = xo_nm
         self._yo_nm = yo_nm
 
+    def set_scan_transform(self, rotation_deg: float = 0.0, swap: bool = False):
+        """The scan path transform of the running scan (path block 'transform', SROT), used by
+        the right-click recenter (A12).  rotation_deg as in scan_paths.make_block; swap=True
+        only while the raster panel shows a cross-hatch odd frame in its own (transposed)
+        orientation.  Default: no rotation, no swap (FW <= 5.6 behaviour)."""
+        import scan_paths
+        c, s = scan_paths.rot_q15(rotation_deg)
+        self._rot_cs = (c / scan_paths.Q15, s / scan_paths.Q15)
+        self._rot_swap = bool(swap)
+
     def auto_range(self):
         """Fit both image viewboxes to their content ('View All')."""
         for vb in (self._vb_zt, self._vb_et):
@@ -427,9 +485,7 @@ class LiveRaster(QWidget):
     def _bind_fold(self):
         """(Re)create the shared fold for the current geometry and alias its
         buffers (pipeline v2, reconstruct.LiveFold)."""
-        self._fold = reconstruct.LiveFold(
-            self._H, self._half,
-            getattr(self, "_drift_dx", 0), getattr(self, "_drift_dy", 0))
+        self._fold = reconstruct.LiveFold(self._H, self._half, *self._updown_eff())
         f = self._fold
         self._z_trace, self._z_retrace = f.z_trace, f.z_retrace
         self._e_trace, self._e_retrace = f.e_trace, f.e_retrace
@@ -442,11 +498,59 @@ class LiveRaster(QWidget):
 
     def clear(self):
         self._fold.reset()
+        self._ext_mode, self._ext_frame = False, None
+        self._repaint_timer.stop()
         self._push_all_images(auto=False)
+
+    def set_external_images(self, z_img, e_img, frame=None, span=None):
+        """Show images built elsewhere (non-raster scan paths, reconstruct.LiveGrid) in the same
+        panels, levels and display options.  Shape must be (H, half); unvisited cells (NaN) are
+        drawn at the image median so they neither stretch the levels nor read as features.
+        frame: the grid's frame number (LiveGrid.frame); Auto/cycle levels when it changes, as
+        the raster levels at each completed Y cycle (A13).  Without it Auto/cycle levels on the
+        first image after clear() only.  Continuous levels at most every 0.5 s in both cases.
+        span: image width / scan size (LiveGrid.extent / spec.scan_size; default 1), for the
+        right-click recenter.  The grid is in the stage frame (positions already rotated), so
+        the recenter applies no rotation here."""
+        def fill(a):
+            a = np.asarray(a, np.float32)
+            fin = np.isfinite(a)
+            return np.where(fin, a, np.median(a[fin]) if fin.any() else 0.0).astype(np.float32)
+        z, e = fill(z_img), fill(e_img)
+        if z.shape != self._z_trace.shape:
+            return False
+        first = not self._ext_mode
+        self._ext_mode = True
+        self._ext_span = float(span) if span else 1.0
+        self._z_trace[:] = z; self._z_retrace[:] = z
+        self._e_trace[:] = e; self._e_retrace[:] = e
+        self._painted[:] = np.isfinite(np.asarray(z_img, np.float32)).any(axis=1)
+        self._push_all_images(auto=False)
+        # Level tracking, same modes as the raster (A13): the raster's only caller of
+        # _do_autolevel is update_line, which the grid view never runs.
+        if self._rb_lvl_cycle.isChecked():
+            new_cycle = first if frame is None else (frame != self._ext_frame)
+            if new_cycle:
+                self._do_autolevel()
+        elif self._rb_lvl_cont.isChecked():
+            now = time.monotonic()
+            if now - self._last_ext_autolevel > 0.5:
+                self._last_ext_autolevel = now
+                self._do_autolevel()          # whole image: "recent rows" means nothing here
+        self._ext_frame = frame
+        return True
 
     @Slot(int, object, object)
     def update_line(self, line_number: int,
-                     z_arr: np.ndarray, err_arr: np.ndarray):
+                     z_arr: np.ndarray, err_arr: np.ndarray, crc_ok: bool = True,
+                     flags=None):
+        # A7: a line whose 'V' CRC failed is never painted (its line number and samples are
+        # untrusted) and does not advance the fold.  Torn lines (CRC good) paint normally.
+        # lineReady carries no CRC flag, so callers that have the LineRecord pass rec.crc_ok
+        # (None = no CRC, FW <= 5.6 'L' frames, paints).
+        if crc_ok is False:
+            return
+        self._ext_mode = False
         # Y FOLD (shared: reconstruct.LiveFold): one line-counter cycle
         # (0..2H-1) is one Y triangle; lines 0..H-1 are the UP sweep, H..2H-1
         # the DOWN sweep folded back over the same rows (D9 naming).
@@ -462,26 +566,13 @@ class LiveRaster(QWidget):
         if ev["wrapped"] and self._rb_lvl_cycle.isChecked():
             # cycle wrapped: one full up+down Y triangle completed
             self._do_autolevel()
-        self._fold.drift_dx, self._fold.drift_dy = self._drift_dx, self._drift_dy
-        res = self._fold.add_line(line_number, z_arr, err_arr)
+        self._fold.drift_dx, self._fold.drift_dy = self._updown_eff()
+        # A10: 'V' header flags (bit0 = cross-hatch transposed frame); None for 'L' lines
+        res = self._fold.add_line(line_number, z_arr, err_arr, flags=flags or 0)
         self._paint_counter = self._fold.paint_counter
         if not res["painted"]:
             return  # short/garbled frame, or drift-shifted row off the frame
         half = self._half
-
-        # Row-aligned display is expensive (H degree-5 polyfits per channel
-        # per repaint), so with Row align on, full-image repaints cap at
-        # ~10 Hz.  The buffers above always update — no data is skipped,
-        # the next repaint catches up.
-        now = time.monotonic()
-        if (not self._chk_rowalign.isChecked()
-                or now - getattr(self, "_last_repaint", 0.0) > 0.1):
-            self._last_repaint = now
-            self._img_zt.setImage(self._z_disp(self._z_trace), autoLevels=False)
-            self._img_zr.setImage(self._z_display(self._z_retrace), autoLevels=False)
-            self._img_et.setImage(self._e_disp(self._e_trace), autoLevels=False)
-            self._img_er.setImage(self._e_display(self._e_retrace),
-                                  autoLevels=False)
 
         # Continuous level tracking: re-level when selected — but at most
         # ~2 Hz.  _do_autolevel row-aligns both channels (H polyfits each)
@@ -494,19 +585,40 @@ class LiveRaster(QWidget):
                 self._last_autolevel = now
                 self._do_autolevel(recent=True)
 
-        # 1D Z-trace of the most recent line, x-axis in nm.
-        x_nm = np.linspace(0.0, self._scan_size_nm, half)
-        self._curve.setData(x_nm, self._z_display(np.asarray(z_arr[:half], np.float32)))
+        # 1D Z-trace of the most recent line, x-axis in nm: drawn with the
+        # image repaints (setData per line was ~8 % of the GUI at 195 lines/s).
+        self._last_line_z = np.asarray(z_arr[:half], np.float32)
+
+        # Full-image repaints are rate-limited (A9); the buffers above always
+        # update, so no data is skipped and the next repaint catches up.
+        self._request_repaint()
 
     # -------------------------------------------------------------------------
     # Internal
     # -------------------------------------------------------------------------
 
-    def _set_drift(self):
+    def _set_drift(self, *_):
         self._drift_dx = self._sb_drift_x.value()
         self._drift_dy = self._sb_drift_y.value()
+        self._updown_on = self._chk_updown.isChecked()
+        self._updown_set_at = datetime.now().isoformat(timespec="seconds")
         self._settings.setValue("drift_corr_x", self._drift_dx)
         self._settings.setValue("drift_corr_y", self._drift_dy)
+        self._settings.setValue("updown_cal_on", "true" if self._updown_on else "false")
+        self._settings.setValue("updown_cal_set_at", self._updown_set_at)
+        self.updownChanged.emit(self.updown_cal())
+
+    def _updown_eff(self):
+        """(dx, dy) actually applied: the calibration, or (0, 0) when switched off."""
+        if not getattr(self, "_updown_on", True):
+            return 0, 0
+        return getattr(self, "_drift_dx", 0), getattr(self, "_drift_dy", 0)
+
+    def updown_cal(self):
+        """The up/down calibration block recorded with a recording (D64)."""
+        return reconstruct.updown_cal_block(self._drift_dx, self._drift_dy,
+                                            on=getattr(self, "_updown_on", True),
+                                            set_at=getattr(self, "_updown_set_at", None))
 
     def _show_snap_window(self):
         if self._snap_win is None:
@@ -529,8 +641,8 @@ class LiveRaster(QWidget):
         elif (getattr(self, "_snap_up", None) is not None
                 and self._snap_up.shape == arr.shape):
             dx, dy, r = _sweep_residual(self._snap_up, arr)
-            self._snap_win.set_recommendation(
-                self._drift_dx + dx, self._drift_dy + dy, r)
+            ex, ey = self._updown_eff()
+            self._snap_win.set_recommendation(ex + dx, ey + dy, r)
 
     def _row_align_changed(self, *_):
         self._settings.setValue(
@@ -552,17 +664,74 @@ class LiveRaster(QWidget):
         return (self._chk_rowalign.isChecked(),
                 self._cmb_rowalign.currentText())
 
+    def _plane_changed(self, on):
+        self._settings.setValue("plane_level_on", "true" if on else "false")
+        self._push_all_images(auto=False)
+
+    def _plane(self, arr):
+        """Plane-level the displayed array over the rows painted so far (unpainted rows are
+        allocation zeros and would skew the fit)."""
+        if not self._chk_plane.isChecked():
+            return arr
+        a = np.array(arr, np.float32)
+        painted = getattr(self, "_painted", None)
+        if painted is not None and painted.any() and not painted.all():
+            a[~painted] = np.nan
+            out = reconstruct.plane_level(a)
+            return np.where(painted[:, None], out, 0.0).astype(np.float32)
+        return reconstruct.plane_level(a)
+
     def _z_disp(self, arr):
-        arr = self._z_display(arr)
+        arr = self._plane(self._z_display(arr))
         if self._chk_rowalign.isChecked():
-            return _row_align(arr, self._cmb_rowalign.currentText())
+            # along the scan lines: columns while a cross-hatch odd frame paints (Oct 29 audit)
+            return reconstruct.align_lines(arr, self._cmb_rowalign.currentText(),
+                                           self._fold.transposed)
         return arr
 
     def _e_disp(self, arr):
-        a = self._e_display(arr)
+        a = self._plane(self._e_display(arr))
         if self._chk_rowalign.isChecked():
-            a = _row_align(a, self._cmb_rowalign.currentText())
+            a = reconstruct.align_lines(a, self._cmb_rowalign.currentText(),
+                                        self._fold.transposed)
         return a
+
+    # Repaint budget (A9).  Plane level (two plane fits per repaint), Row align
+    # (H degree-5 polyfits per channel) and the linearized-current view (exp
+    # over the frame) cost milliseconds per repaint at 256 px; per line at the
+    # firmware's ~195 lines/s Plane level alone saturated the GUI thread.  So
+    # repaints cap at 10 Hz with any of them on, 30 Hz without (the screen
+    # gains nothing from more), and never take more than ~20 % of the GUI
+    # thread whatever the image size: the next one waits 4x the last one's cost.
+    REPAINT_MIN_S = 1 / 30
+    REPAINT_MIN_S_COSTLY = 0.1
+    REPAINT_DUTY = 0.2
+
+    def _costly_display(self):
+        return (self._chk_plane.isChecked() or self._chk_rowalign.isChecked()
+                or self._lin_mode)
+
+    def _request_repaint(self):
+        """Repaint now if the budget allows, else make sure a deferred repaint is pending (so
+        the last lines of a scan always reach the screen)."""
+        now = time.monotonic()
+        if now >= self._next_repaint:
+            self._repaint_timer.stop()
+            self._repaint_now()
+        elif not self._repaint_timer.isActive():
+            self._repaint_timer.start(max(1, int(math.ceil((self._next_repaint - now) * 1000))))
+
+    def _repaint_now(self):
+        t0 = time.monotonic()
+        self._push_all_images(auto=False)
+        z = getattr(self, "_last_line_z", None)
+        if z is not None:
+            self._curve.setData(np.linspace(0.0, self._scan_size_nm, len(z)), self._z_display(z))
+            self._last_line_z = None
+        t1 = time.monotonic()
+        gap = self.REPAINT_MIN_S_COSTLY if self._costly_display() else self.REPAINT_MIN_S
+        self._last_repaint = t0
+        self._next_repaint = t0 + max(gap, (t1 - t0) / self.REPAINT_DUTY)
 
     def _push_all_images(self, auto: bool):
         self._img_zt.setImage(self._z_disp(self._z_trace), autoLevels=auto)
@@ -612,15 +781,30 @@ class LiveRaster(QWidget):
             if not vb.sceneBoundingRect().contains(sp):
                 continue
             pt = vb.mapSceneToView(sp)
-            px, py = pt.x(), pt.y()
-            # View coords are physical rect units (width 2*half, height H)
-            # → fraction of scan, centered on current offset.
-            frac_x = (px / (2 * self._half)) - 0.5
-            frac_y = (py / self._H) - 0.5
-            new_xo = self._xo_nm + frac_x * self._scan_size_nm
-            new_yo = self._yo_nm + frac_y * self._scan_size_nm
-            self.scanOffsetRequested.emit(new_xo, new_yo)
+            self.scanOffsetRequested.emit(*self.view_to_offset(pt.x(), pt.y()))
             return
+
+    def view_to_offset(self, px, py):
+        """Image view coordinates -> new scan offsets (nm), centred on the clicked point.
+        View coords are the physical rect (_apply_physical_rects: width half, height H).
+        CR6 (2026-10-25): X divided by 2*half (the pre-fold width), so a right-click
+        recentred X up to a quarter scan short.
+        A12: the raster image is in the scan frame, but the firmware adds the offsets after
+        sp_transform (rotate about the centre, then the cross-hatch transpose), in the stage
+        frame, so the displacement goes through the same transform.  XOFS/YOFS/SCSZ share one
+        nm->LSB scale, so rotating in nm equals rotating in position units.  The non-raster
+        grid is already in the stage frame (no rotation) and spans _ext_span scan sizes."""
+        if self._ext_mode:
+            size = self._scan_size_nm * self._ext_span
+            return (self._xo_nm + ((px / self._half) - 0.5) * size,
+                    self._yo_nm + ((py / self._H) - 0.5) * size)
+        u = ((px / self._half) - 0.5) * self._scan_size_nm
+        v = ((py / self._H) - 0.5) * self._scan_size_nm
+        c, s = self._rot_cs
+        dx, dy = u * c - v * s, u * s + v * c
+        if self._rot_swap:
+            dx, dy = dy, dx
+        return (self._xo_nm + dx, self._yo_nm + dy)
 
     # -------------------------------------------------------------------------
     # Buttons
@@ -649,8 +833,10 @@ class LiveRaster(QWidget):
                 painted = mask
         if painted is not None and painted.any() and not painted.all():
             zd, ed = zd[painted], ed[painted]
-        lo_z, hi_z = np.percentile(zd, [2, 98])
-        lo_e, hi_e = np.percentile(ed, [2, 98])
+        if not (np.isfinite(zd).any() and np.isfinite(ed).any()):
+            return
+        lo_z, hi_z = np.nanpercentile(zd, [2, 98])     # NaN: calibration edge columns (D64)
+        lo_e, hi_e = np.nanpercentile(ed, [2, 98])
         self._hist_z.setLevels(float(lo_z), float(hi_z))
         self._hist_e.setLevels(float(lo_e), float(hi_e))
 

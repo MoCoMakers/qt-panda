@@ -1,5 +1,12 @@
 """Docs: tick epochs across resets, line-number slip, sidecar spp bug, back-test findings."""
-TP = "C:/Users/enact/Projects/qt-panda/docs/test-plans"
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
+TP = (_REPO + "/docs/test-plans")
 s = ""
 
 

@@ -180,3 +180,9 @@ Easiest first:
 2. With the tip not tunnelling, run a scan at 195 Hz lines and check the current for a pattern locked to each line. The existing check was at 32.6 Hz.
 3. Scope analog ground against the USB shield, and the Z DAC output, triggered once per scan line.
 4. Try a ferrite on the USB cable, or a powered hub. Most USB isolators run at full speed only (12 Mbit/s); the 100 kHz raw tap alone needs about 1 MB/s, so an isolator would break it.
+
+## External references
+
+| Link | What | Status |
+|---|---|---|
+| [hackaday.io project 29332, build log (Wayback Machine copy, 2021-04-12)](https://web.archive.org/web/20210412073144/https://hackaday.io/project/29332/log) | A hackaday.io project build log, added by the operator on 2026-10-30 during the scan-range and calibration discussion (disc scanner range, nm per volt, rulers). | Summarised from the operator's pasted text in [references/pvc-stm-ekkens-hackaday.md](references/pvc-stm-ekkens-hackaday.md) ("The PVC Scanning Tunneling Microscope", Tom Ekkens): fields up to about 3.6 µm, DVD+R / aluminium foil / penny samples with their bias and line times. Photos not retrieved. |

@@ -5,12 +5,21 @@ Y-cycle (line-number wrap).  Trace and retrace are kept separate except in
 the direction-flip (lag) measure, which needs both.
 Holds: raw 100 kHz blocks sliced to each hold window by pc_time.
 """
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import glob, json, os, re, struct, sys
 import numpy as np
 
-D = "C:/Users/enact/Projects/qt-panda/TeamUpdate/data/2026-Oct-22/"
+D = (data_paths.DATA_ROOT + "/2026-Oct-22/")
 J = D + "session_1792709026869.jsonl"
-FH = struct.Struct('<BdHH'); RH = struct.Struct('<BdHHII')
+RH = struct.Struct('<BdHHII')                 # raw ISR capture blocks (.raw)
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+import frame_logger  # noqa: E402
 RAW_DT = np.dtype([('adc', '>i2'), ('z', '>i4'), ('err', '>i4')])
 
 # ---- rung windows from journal notes
@@ -42,15 +51,9 @@ def load_lines(t0, t1):
         st = int(os.path.basename(f).split("_")[1]) / 1000
         if st > t1 or st < t0 - 3600:
             continue
-        with open(f, "rb") as fh:
-            while True:
-                h = fh.read(FH.size)
-                if len(h) < FH.size: break
-                m, t, ln, n = FH.unpack(h); p = fh.read(8 * n)
-                if len(p) < 8 * n: break
-                if t0 <= t <= t1:
-                    out.append((t, ln, np.frombuffer(p[:4*n], '<i4').astype(float),
-                                np.frombuffer(p[4*n:], '<i4').astype(float)))
+        # any .frames version ('F' and FW 5.7 'G', audit P7)
+        out += [(t, ln, z.astype(float), e.astype(float))
+                for t, ln, z, e in frame_logger.read_frames(f) if t0 <= t <= t1]
     return out
 
 

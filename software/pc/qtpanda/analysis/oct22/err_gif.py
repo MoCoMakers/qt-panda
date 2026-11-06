@@ -1,4 +1,11 @@
 """GIF of the error-trace channel, sweeps #12-#32, plus error-channel repeat metrics."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, datetime as dt
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "morph_report.py"),
@@ -38,7 +45,7 @@ for i in range(12, 33):
            fill=(190, 190, 190), font=small)
     frames.append(canvas)
 
-out = "C:/Users/enact/Projects/qt-panda/TeamUpdate/data/2026-Oct-22/err_trace_12-32.gif"
+out = (data_paths.DATA_ROOT + "/2026-Oct-22/err_trace_12-32.gif")
 frames[0].save(out, save_all=True, append_images=frames[1:], duration=700, loop=0)
 print(out, len(frames), "frames")
 

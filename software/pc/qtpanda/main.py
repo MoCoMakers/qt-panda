@@ -63,6 +63,12 @@ import drift_hold
 import clip_guard
 import dac_restore
 import superscan
+import fw_args
+import fw_config
+import reconstruct
+import scan_paths
+import scan_panel
+import layout_compact
 from collections import deque
 
 print("Profile:",
@@ -159,6 +165,19 @@ class PrecisionWheelFilter(QtCore.QObject):
                 obj.setValue(obj.value() + delta)
             return True
         return False
+
+
+def quality_meter_html(sh):
+    """Rich text for the live data-quality meter from OutOfRangeMonitor.shares()."""
+    if sh is None:
+        return "Data quality: — (no scan lines yet)"
+    ok, lost, clip, rail, n = sh
+    col = "#2a7d4b" if ok >= 0.7 else ("#a86a12" if ok >= 0.4 else "#b03a2e")
+    txt = (f"<b style='color:{col}'>In range {ok * 100:.0f}%</b> · no current {lost * 100:.0f}%"
+           f" · clipped {clip * 100:.0f}%")
+    if rail > 0.5:
+        txt += " · <b style='color:#b03a2e'>Z at rail</b>"
+    return f"Last {n} lines: {txt}"
 
 
 class Widget(QWidget):
@@ -500,6 +519,11 @@ class Widget(QWidget):
         # ----------------------
         self.build_fourier_tab()
 
+        # Legacy sidebar held to ~15% of the width (operator 2026-10-24): its
+        # wide rows re-flow two units per line; every widget and signal stays.
+        # Last, after everything that adds widgets to sidebar rows.
+        layout_compact.compact_sidebar(self.ui)
+
 
     # ----------------------
     # Custom Box control
@@ -561,6 +585,11 @@ class Widget(QWidget):
 
     def _push_cs_geometry(self):
         sc = self._scan_ctrl
+        if sc.is_running() and not self._cs_path_panel.is_raster():
+            # Audit A3: a new size on a running non-raster path cannot apply in place
+            # (the firmware stops in place); Apply restarts the run with it.
+            self._cs_status_lbl.setText("Scan size change: press Apply to restart the path")
+            return
         sc.set_scan_size(self._cs_scansize.value())
         sc.set_offsets(self._cs_xofs.value(), self._cs_yofs.value())
         self._cs_raster.set_scan_geometry(self._cs_scansize.value(),
@@ -846,14 +875,20 @@ class Widget(QWidget):
                 stm_control.describe_open_failure(port, e))
             return
         self._settings.setValue("serial/port", port)
+        # P4: the firmware behind the port may have changed (reflash, other device): forget the
+        # last identity so the Scan panel falls back to raster until this firmware's VERS
+        # reply arrives (a firmware that never answers keeps experimental paths off).
+        self._fw_version = None
+        self._fw_caps = frozenset()
+        if getattr(self, "_cs_path_panel", None) is not None:
+            self._cs_path_panel.set_capabilities(self._fw_caps)
         # ISR rate from device calibration (SETD is volatile — firmware
         # boots at 40 µs).  100 kHz bench-validated 2026-07-31 (DIAG:
         # 4-5 µs worst tick, zero overruns).  NOTE: KIGA integrates per
         # tick, so loop gain scales with this rate — retune Ki if the
         # rate changes.
         isr_hz = float(getattr(self._cal, "control_rate_hz", 25000.0))
-        dt_us = max(10, int(round(1e6 / isr_hz)))
-        self.stm.send_cmd(f"SETD {dt_us}", src="auto")
+        self.stm.send_cmd(f"SETD {self.setd_us(isr_hz)}", src="auto")
         # Recording posture (operator directive 2026-07-14): record ALL data
         # at ALL times while the COM port is working — journal + 200 Hz
         # status stream start with the port, not on demand, so any hour of
@@ -925,6 +960,7 @@ class Widget(QWidget):
     def on_cmdStop_clicked(self):
         print("[CMD] STOP")
         self.stm.stop()
+        self._cs_cancel_pending_run()            # nothing deferred may start after STOP (P3)
         # Stop must also de-energize the coils: an interrupted approach
         # otherwise leaves holding current flowing — heat right at the tip
         # -> thermal expansion (bench request 2026-07-14).  Reuse the
@@ -937,12 +973,13 @@ class Widget(QWidget):
     def on_cmdReset_clicked(self):
         print("[CMD] RESET")
         self.stm.reset()
+        self._cs_cancel_pending_run()
         # Post-reset the DAC registers physically sit at 0 (= the -5 V
         # rails); the old GUI merely DISPLAYED 32768.  Make the historical
-        # expectation true: drive all axes + bias to mid-scale (0 V)
-        # (operator observation 2026-07-15).
+        # expectation true: drive all axes to mid-scale (operator
+        # observation 2026-07-15) and bias to the +40 mV default (2026-10-30).
         for cmd in ("DACX 32768", "DACY 32768", "DACZ 32768",
-                    "BIAS 32768"):
+                    f"BIAS {stm_control.BIAS_DEFAULT_DAC}"):
             self.stm.send_cmd(cmd, src="auto")
 
 
@@ -1099,6 +1136,15 @@ class Widget(QWidget):
         else:
             print("[CMD] CONST_CURRENT_OFF")
             self.stm.turn_off_const_current()
+
+    def _sync_cs_cc(self, checked):
+        """Show the Constant Current state on the Continuous Scan tab's clone box without
+        sending anything (the original box owns the command)."""
+        box = getattr(self, "_cs_chk_cc", None)
+        if box is not None and box.isChecked() != bool(checked):
+            box.blockSignals(True)
+            box.setChecked(bool(checked))
+            box.blockSignals(False)
 
     @Slot()
     def on_cmdCCOn_clicked(self):
@@ -1511,6 +1557,7 @@ class Widget(QWidget):
                                     st.is_const_current, st.is_approaching)
         if not dz:
             return
+        self._cs_cancel_pending_run()               # audit A15: no deferred RUN after a trip
         if self._scan_ctrl.is_running():
             self._on_cs_halt()
         z = int(st.dac_z)
@@ -1800,6 +1847,9 @@ class Widget(QWidget):
         self._stab_streaming = True
         self.stm.hist_length = 20000       # keep ~100 s at 200 Hz for plots
         self.stm.send_cmd(f"STRM {self.STAB_STREAM_HZ}", src="auto")
+        # Ask the firmware's identity now that a reader owns the port (the
+        # reply goes to _on_fw_ascii; never while GSTS polling, D42).
+        self.stm.send_cmd("VERS", src="auto")
         QTimer.singleShot(1500, self._check_stab_stream_alive)
         print(f"[STAB] streaming status at {self.STAB_STREAM_HZ} Hz (STRM)")
 
@@ -1955,6 +2005,7 @@ class Widget(QWidget):
         emitted with no listener."""
         print(f"[FW] {line}")
         session_journal.note(f"fw: {line}", src="auto")
+        self._note_fw_version(line)
 
     # --- RAWD raw ISR-tap capture (Phase 5) --------------------------------
     # Every 40 µs ISR sample (adc, z, err) streamed in 512-sample blocks and
@@ -2630,6 +2681,7 @@ class Widget(QWidget):
             self.ui.chkConstCurrent.blockSignals(True)
             self.ui.chkConstCurrent.setChecked(status.is_const_current)
             self.ui.chkConstCurrent.blockSignals(False)
+            self._sync_cs_cc(status.is_const_current)
 
         # Z ownership: with feedback engaged (constant-current mode) the ISR
         # PI rewrites the Z DAC every tick, so manual Z is meaningless —
@@ -2654,6 +2706,19 @@ class Widget(QWidget):
                    " — Retract/CC-off to control Z manually")
             self._cs_zslider.setToolTip(tip)
             self.ui.scr_DACZ.setToolTip(tip)
+            self.ui.spnDACZ.setEnabled(z_manual)
+            self.ui.spnDACZ.setToolTip(tip)
+        # X/Y ownership (F-1): during a continuous scan (and FW 5.7's RUN/HALT
+        # ramps) the ISR owns X/Y; FW 5.7 refuses DACX/DACY then (A5), so the
+        # manual X/Y controls are greyed rather than silently ignored.
+        xy_manual = not (status.is_scanning or self._scan_ctrl.is_running())
+        if self.ui.spnDACX.isEnabled() != xy_manual:
+            tip = ("" if xy_manual else
+                   "X/Y are owned by the continuous scan — HALT to move them manually")
+            for w in (self.ui.spnDACX, self.ui.scr_DACX, self.ui.spnDACY,
+                      self.ui.scr_DACY, self.ui.cmdSetDAC):
+                w.setEnabled(xy_manual)
+                w.setToolTip(tip)
 
         history = self.stm.history
 
@@ -2864,6 +2929,14 @@ class Widget(QWidget):
 
         top_row = QHBoxLayout()
 
+        # ---- Scan path first (pipeline v2 C1, D32) -----------------------------
+        # Raster is the default and today's scan; the experimental paths switch
+        # on when the firmware reports SPTH (FW 5.7).  The panel describes the
+        # scan; RUN turns it into firmware commands and the sidecar records it.
+        self._cs_path_panel = scan_panel.ScanPathPanel()
+        self._cs_path_panel.set_capabilities(self._fw_caps)
+        top_row.addWidget(self._cs_path_panel)
+
         # ---- Scan geometry (physical units) ---------------------------------
         geo_box = QGroupBox("Scan geometry")
         geo_form = QFormLayout(geo_box)
@@ -3039,6 +3112,21 @@ class Widget(QWidget):
         self._cs_ki.setDecimals(4)
         self._cs_ki.setValue(round(16.0 * 25000.0 / isr_hz, 4))
         fb_form.addRow("Ki:", self._cs_ki)
+        # CR4 (2026-10-25): KIGA integrates once per ISR tick, so its effect is
+        # Ki x ISR rate per second.  The box keeps the operators' KIGA number;
+        # this line shows the per-second gain, and a change of ISR rate rescales
+        # Ki so the loop keeps behaving the same (recorded as ki_per_s).
+        self._cs_ki_gain = QLabel("")
+        self._cs_ki_gain.setStyleSheet("color:#555")
+        self._cs_ki_gain.setToolTip(
+            "Integral gain per second = Ki x ISR rate.  The firmware applies Ki once per "
+            "control tick, so the same Ki is a stronger loop at a faster tick; if the ISR "
+            "rate changes, the GUI rescales Ki to keep this number.")
+        fb_form.addRow("", self._cs_ki_gain)
+        self._cs_ki_isr = isr_hz
+        self._cs_ki.valueChanged.connect(self._update_ki_gain)
+        self._cal.changed.connect(self._rescale_ki_for_isr)
+        self._update_ki_gain()
 
         # Slow anti-drift Z servo for constant-height mode (~0.1 Hz
         # bandwidth: cancels thermal/creep drift of the baseline without
@@ -3066,6 +3154,18 @@ class Widget(QWidget):
             "clears.  Only ever retracts.  Stands down while CC/ENGA owns Z "
             "or during approach.")
         fb_form.addRow("", self._cs_clip_guard)
+
+        # D61/D62: FW 5.7 moves X/Y smoothly (RUN ramps to the scan start; an offset
+        # change while scanning slews).  Off = FW 5.6 one-tick jumps (RAMP 0).  HALT
+        # never moves X/Y either way.  Sent at every RUN when the firmware has RAMP.
+        self._cs_smooth_xy = QCheckBox("Smooth X/Y moves")
+        self._cs_smooth_xy.setChecked(True)
+        self._cs_smooth_xy.setToolTip(
+            "FW 5.7: RUN ramps X/Y to the scan start and an offset change while "
+            "scanning glides at scan speed, instead of jumping in one tick into the "
+            "158.7 Hz resonance.  Off = the FW 5.6 jumps (RAMP 0).  HALT never moves "
+            "X/Y.  Applied at the next RUN; ignored by firmware without RAMP.")
+        fb_form.addRow("", self._cs_smooth_xy)
 
         fb_box.setMaximumWidth(215)
         top_row.addWidget(fb_box)
@@ -3156,13 +3256,24 @@ class Widget(QWidget):
 
         self._cs_btn_run = QPushButton("▶  RUN")
         self._cs_btn_run.setStyleSheet("background-color: #4CAF50; color: white;")
-        self._cs_btn_run.clicked.connect(self._on_cs_run)
+        # lambda: clicked(bool) would otherwise arrive as mode=False and skip the mode dialog
+        self._cs_btn_run.clicked.connect(lambda: self._on_cs_run())
         act_layout.addWidget(self._cs_btn_run)
 
         self._cs_btn_halt = QPushButton("■  HALT")
         self._cs_btn_halt.setStyleSheet("background-color: #f44336; color: white;")
         self._cs_btn_halt.clicked.connect(self._on_cs_halt)
         act_layout.addWidget(self._cs_btn_halt)
+
+        # Clone of the Scanning tab's Constant Current box (operator 2026-10-30: central, so it
+        # sits by RUN/HALT too).  One setting: ticking either drives the original's handler.
+        self._cs_chk_cc = QtWidgets.QCheckBox("Constant Current")
+        self._cs_chk_cc.setToolTip("Same setting as Constant Current on the Scanning tab; "
+                                   "the two boxes always show the same state.")
+        self._cs_chk_cc.setChecked(self.ui.chkConstCurrent.isChecked())
+        self._cs_chk_cc.toggled.connect(self.ui.chkConstCurrent.setChecked)
+        self.ui.chkConstCurrent.toggled.connect(self._sync_cs_cc)
+        act_layout.addWidget(self._cs_chk_cc)
 
         # ---- Superscan: fuse N drift-jittered frames into one HD image ----
         from PySide6.QtWidgets import QComboBox as _QCB
@@ -3203,6 +3314,19 @@ class Widget(QWidget):
         # 2026-07-14).
         amp_box = QGroupBox("Current (live)")
         amp_layout = QVBoxLayout(amp_box)
+        # Mini data-quality meter (operator 2026-10-25): how much of what the
+        # scan records carries height information.  Per PIXEL from the error
+        # channel (a pixel averages its samples); exact per-tick counts once the
+        # firmware sends v2 frames.  Same thresholds as the replay labels.
+        self._cs_quality = QLabel("Data quality: — (no scan lines yet)")
+        self._cs_quality.setTextFormat(Qt.RichText)
+        self._cs_quality.setToolTip(
+            "Share of recent pixels (last 64 lines) whose current was in range, at no current "
+            "(below the ~55-count floor: the tip too far, no height information) or clipped "
+            "(ADC rail: the tip too close).  Measured per pixel from the feedback error; "
+            "green >= 70% in range, amber >= 40%, red below.  'Z at rail' = feedback railed "
+            "at full extension (no signal even if the status says constant current).")
+        amp_layout.addWidget(self._cs_quality)
         self._cs_amp = plotframe.PlotFrame()
         self._cs_amp.add_plot("Current", "time(s)", "amp",
                               pen=pg.mkPen("r", width=2))
@@ -3215,9 +3339,11 @@ class Widget(QWidget):
         # other groupbox is width-capped, this one takes ALL remaining
         # width (stretch) and is guaranteed a wide floor.  Height stays
         # capped so the strip keeps the height the groupboxes set.
-        amp_box.setMinimumWidth(360)
-        amp_box.setMaximumHeight(235)
-        self._cs_amp.setMinimumHeight(80)
+        # Larger again (operator 2026-10-24: the running current trace is
+        # important and was too small): the narrow sidebar freed the width.
+        amp_box.setMinimumWidth(520)
+        amp_box.setMaximumHeight(330)
+        self._cs_amp.setMinimumHeight(240)
         top_row.addWidget(amp_box, stretch=1)
 
         tab_layout.addLayout(top_row)
@@ -3239,8 +3365,14 @@ class Widget(QWidget):
         # The frame logger MUST be connected first: Qt invokes slots in
         # connection order, so every line is on disk before it is drawn.
         self._frame_logger = frame_logger.FrameLogger()  # -> data_paths day folder
-        self._scan_ctrl.lineReady.connect(self._frame_logger.on_line)
-        self._scan_ctrl.lineReady.connect(self._cs_raster.update_line)
+        # Full records (pipeline v2): 'L' frames are written exactly as before,
+        # FW 5.7 'V' frames as 'G' records with tick/boot/sequence/current sums.
+        self._scan_ctrl.recordReady.connect(self._frame_logger.on_record)
+        self._scan_ctrl.recordReady.connect(self._cs_on_record)
+        # Raster lines fold into the live raster; non-raster scan paths are
+        # gridded by position (C2) — _cs_on_record routes each line (with its 'V'
+        # frame number and flags, A10), after the logger has it on disk.
+        self._cs_livegrid = None
         self._cs_frames_since_run = 0
         self._scan_ctrl.lineReady.connect(self._on_cs_frame_seen)
         self._scan_ctrl.zUpdated.connect(self._set_cs_zslider_from_scan)
@@ -3255,6 +3387,15 @@ class Widget(QWidget):
         self._scan_ctrl.statusFrame.connect(self._on_status_frame)
         self._scan_ctrl.statusFrame.connect(
             self._log_status_direct, QtCore.Qt.DirectConnection)
+
+        # The scan panel's derived numbers and its firmware check follow the
+        # geometry boxes as they are edited (before Apply).
+        self._cs_path_panel.set_spec_source(self._cs_ui_spec)
+        for _sb in (self._cs_scansize, self._cs_linerate, self._cs_xofs, self._cs_yofs):
+            _sb.valueChanged.connect(self._cs_path_panel.schedule_refresh)
+        for _sb in (self._cs_pixels, self._cs_spp):
+            _sb.valueChanged.connect(self._cs_path_panel.schedule_refresh)
+        self._cs_linerepeat.currentIndexChanged.connect(self._cs_path_panel.schedule_refresh)
 
         # Geometry spinboxes -> red rectangle (live mirror; typing nm stays
         # exact/authoritative — the box is a view of the same truth).
@@ -3283,8 +3424,14 @@ class Widget(QWidget):
         self._clip_timer.timeout.connect(self._clip_guard_tick)
         self._clip_timer.start(250)
         self._scan_ctrl.runningChanged.connect(self._on_scan_running_changed)
+        # P3: a HALT or retract from anywhere (button, copilot, clip guard) cancels a RUN
+        # that is still pending (CR5 restart, ENGA-then-run).
+        self._cs_run_gen = 0
+        self._scan_ctrl.halted.connect(self._cs_cancel_pending_run)
+        self._scan_ctrl.retracted.connect(self._cs_cancel_pending_run)
         # Right-click-to-pan: raster → offset spinboxes → firmware
         self._cs_raster.scanOffsetRequested.connect(self._on_cs_offset_picked)
+        self._cs_raster.updownChanged.connect(self._on_updown_changed)
 
         self._cs_tab = tab
         self.ui.tabWidget.addTab(tab, "Continuous Scan")
@@ -3296,8 +3443,93 @@ class Widget(QWidget):
     # ---- Continuous-scan slot handlers ---------------------------------------
 
     @Slot()
+    def _update_ki_gain(self, *_):
+        isr = float(getattr(self._cal, "control_rate_hz", 25000.0))
+        self._cs_ki_gain.setText(f"= {self._cs_ki.value() * isr:,.0f} /s at {isr / 1000:g} kHz")
+
+    @staticmethod
+    def setd_us(isr_hz):
+        """SETD argument for an ISR rate (the rounding used at every port open)."""
+        return max(10, int(round(1e6 / isr_hz)))
+
+    def set_isr_from_setd(self, us):
+        """A SETD request (copilot /command): set the calibration ISR rate, so Ki is rescaled and
+        SETD + KIGA go out together, or the change is refused while scanning (P8)."""
+        hz = 1e6 / max(5, min(int(us), 1000))                    # the firmware's SETD clamp
+        self._cal.set_field("control_rate_hz", hz)
+        return {"ok": abs(self._cal.control_rate_hz - hz) < 1e-6,
+                "control_rate_hz": self._cal.control_rate_hz, "ki": self._cs_ki.value(),
+                "status": self._cs_status_lbl.text()}
+
+    def _rescale_ki_for_isr(self, *_):
+        """Keep the per-second integral gain when the ISR rate changes (CR4), and make the
+        firmware follow (P8): the calibration rate is the one source for SETD.  Connected:
+        SETD + KIGA go out at once, ordered so the loop only passes through the lower-gain
+        state (faster ISR: smaller Ki first; slower ISR: SETD first).  Refused while a scan
+        runs (SETD restarts the ISR and changes samples/pixel mid-frame): reverted."""
+        isr = float(getattr(self._cal, "control_rate_hz", 25000.0))
+        old = getattr(self, "_cs_ki_isr", isr)
+        if isr > 0 and old > 0 and abs(isr - old) > 1e-6:
+            real = 1e6 / self.setd_us(isr)                       # what SETD can make (10 us floor,
+            if abs(real - isr) > 1e-6:                            # whole microseconds)
+                self._cs_status_lbl.setText(f"ISR rate {isr:g} Hz is not reachable: "
+                                            f"using {real:g} Hz (SETD {self.setd_us(isr)})")
+                self._cal.set_field("control_rate_hz", real)       # re-enters with the real rate
+                return
+            if self.stm.is_opened and self._scan_ctrl.is_running():
+                msg = (f"ISR rate change to {isr / 1000:g} kHz refused while scanning: "
+                       "HALT first")
+                self._cs_status_lbl.setText(msg)
+                session_journal.note(msg, src="auto")
+                self._cal.set_field("control_rate_hz", old)        # re-enters with isr == old
+                return
+            ki_old = self._cs_ki.value()
+            ki_new = round(ki_old * old / isr, 4)
+            self._cs_ki.setValue(ki_new)
+            msg = (f"ISR rate {old / 1000:g} -> {isr / 1000:g} kHz: Ki rescaled "
+                   f"{ki_old:g} -> {ki_new:g} to keep the loop gain per second")
+            if self.stm.is_opened:
+                setd, kiga = f"SETD {self.setd_us(isr)}", f"KIGA {fw_args.fw_float(ki_new)}"
+                for cmd in ((kiga, setd) if isr > old else (setd, kiga)):
+                    self.stm.send_cmd(cmd, src="auto")
+                msg += f"; sent {setd}, {kiga}"
+            self._cs_status_lbl.setText(msg)
+            session_journal.note(msg, src="auto")
+        self._cs_ki_isr = isr
+        self._update_ki_gain()
+
+    def _cs_geometry_key(self):
+        """What a running scan cannot change in place: pixels/line, line re-scan and the path."""
+        p = self._cs_path_panel
+        key = (int(self._cs_pixels.value()), int(self._cs_linerepeat.currentData() or 1),
+               p.path(), tuple(sorted(p.params().items())), p.sb_rot.value(),
+               p.cmb_seq.currentIndex())
+        if not p.is_raster():
+            # Audit A3: a non-raster path cannot take a new size, line rate or samples/pixel
+            # in place (the firmware would restart it at tick 0: X/Y jump), so those restart too.
+            key += (float(self._cs_scansize.value()), float(self._cs_linerate.value()),
+                    int(self._cs_spp.value()))
+        return key
+
     def _on_cs_apply_settings(self):
-        """Push all current UI values (physical units) to the firmware."""
+        """Push all current UI values (physical units) to the firmware.
+
+        CR5 (2026-10-25): changing pixels/line, line re-scan or the scan path while
+        scanning mixed two geometries in one frame and one recording.  Now Apply does
+        HALT -> apply -> RUN, which also starts a new recording for the new geometry."""
+        key = self._cs_geometry_key()
+        restart = (self._scan_ctrl.is_running()
+                   and getattr(self, "_cs_applied_geom", None) not in (None, key))
+        if restart:
+            self._scan_ctrl.halt()
+            session_journal.note("scan geometry changed while running: HALT, apply, RUN",
+                                 src="auto")
+        self._cs_applied_geom = key
+        self._apply_scan_values()
+        if restart:
+            self._cs_later(300, self._cs_start_run)
+
+    def _apply_scan_values(self):
         self._scan_ctrl.set_scan_size(self._cs_scansize.value())
         n = self._cs_pixels.value()
         self._scan_ctrl.set_pixels_per_line(n)
@@ -3318,6 +3550,15 @@ class Widget(QWidget):
             self._cs_yofs.value())
         self._cs_raster.resize_buffers(n // 2, n)  # Y-folded square (N/2 x N/2)
         self._cs_status_lbl.setText("Settings applied")
+
+    @Slot(dict)
+    def _on_updown_changed(self, cal):
+        """D64: the up/down calibration is part of each recording's reference frame; a change
+        while recording is journaled (the sidecar holds the value at the start)."""
+        if getattr(self._frame_logger, "_f", None) is not None:
+            session_journal.note(
+                f"up/down calibration changed while recording: dx {cal['dx']} dy {cal['dy']} "
+                f"{'on' if cal['on'] else 'off'} (sidecar keeps the start value)", src="auto")
 
     @Slot(float, float)
     def _on_cs_offset_picked(self, xo_nm: float, yo_nm: float):
@@ -3380,7 +3621,7 @@ class Widget(QWidget):
                 self._on_cs_apply_settings()          # SETP before ENGA
                 self._scan_ctrl.engage()
                 self._cs_status_lbl.setText("Engaging feedback…")
-                QtCore.QTimer.singleShot(400, self._cs_run_if_engaged)
+                self._cs_later(400, self._cs_run_if_engaged)
                 return
             if mode != "ch":
                 self._cs_status_lbl.setText(f"Unknown scan mode {mode!r}")
@@ -3401,7 +3642,88 @@ class Widget(QWidget):
             return
         self._cs_start_run()
 
+    @Slot(int, object, object)
+    def _cs_on_line(self, line_number, z_arr, err_arr, frame=None, flags=None):
+        grid = self._cs_livegrid
+        if grid is None:
+            self._cs_raster.update_line(line_number, z_arr, err_arr, flags=flags)
+            return
+        grid.add_line(line_number, z_arr, err_arr, frame=frame, flags=flags)
+        now = time.monotonic()                      # repaint at most ~10 Hz
+        if now - getattr(self, "_cs_grid_paint", 0.0) > 0.1:
+            self._cs_grid_paint = now
+            z, e, _cnt = grid.images()
+            # audit A13: levels follow the level mode, per frame
+            self._cs_raster.set_external_images(z, e, frame=grid.frame,
+                                                span=grid.extent / grid.spec.scan_size)
+
+    @Slot(object)
+    def _cs_on_record(self, rec):
+        """Every scan line (v1 and v2) as a LineRecord: the live quality check runs here so v2
+        lines use their tick counts (P5).  A line that failed its CRC is recorded but not used."""
+        if getattr(rec, "crc_ok", None) is False:
+            return
+        self._cs_on_line(rec.line, rec.z, rec.err, rec.frame, rec.flags)
+        counts = None
+        if getattr(rec, "n_valid", None) is not None:
+            counts = (rec.n_valid, rec.n_clip, rec.n_lost)
+        self._cs_check_range(rec.z, rec.err, counts)
+
+    def _cs_check_range(self, z_arr, err_arr, counts=None):
+        """Live quality warning (study 2026-10-24): most of the current out of range, or Z at
+        the rail, shown on the status line and journalled once per episode."""
+        mon = getattr(self, "_cs_range_mon", None)
+        if mon is None:
+            mon = self._cs_range_mon = reconstruct.OutOfRangeMonitor()
+        was = mon.active
+        # P5: the setpoint actually sent (as the replay index reads it from the journal); the
+        # box value only until a SETP/CCON has gone out on this connection.
+        sp = (getattr(self.stm, "setpoint_lsb_sent", None)
+              or self._scan_ctrl._pa_to_setpoint_lsb(self._cs_setpoint.value()))
+        msg = mon.update(z_arr, err_arr, sp, counts)
+        now = time.monotonic()                      # meter refresh at most ~4 Hz
+        if now - getattr(self, "_cs_quality_t", 0.0) > 0.25:
+            self._cs_quality_t = now
+            self._cs_quality.setText(quality_meter_html(mon.shares()))
+        if msg:
+            self._cs_status_lbl.setText("⚠ " + msg)
+            self._cs_status_lbl.setStyleSheet("color:#c05000;font-weight:bold")
+            if not was:
+                session_journal.note("live warning: " + msg, src="auto")
+        elif was:
+            self._cs_status_lbl.setText("Running… (current back in range)")
+            self._cs_status_lbl.setStyleSheet("")
+
+    @Slot()
+    def _cs_cancel_pending_run(self):
+        self._cs_run_gen += 1
+
+    def _cs_later(self, ms, fn):
+        """Run fn after ms unless a HALT or retract came in between (P3)."""
+        gen = self._cs_run_gen
+        QtCore.QTimer.singleShot(
+            ms, lambda: gen == self._cs_run_gen and self.stm.is_opened and fn())
+
     def _cs_start_run(self):
+        # The Scan panel must describe something the firmware can run (path
+        # capability, integer-overflow limits, LRPT only with the raster).
+        spec, _nm, _isr = self._cs_ui_spec()
+        why = self._cs_path_panel.problem(spec)
+        if why:
+            self._cs_status_lbl.setText("Cannot run: " + why)
+            print(f"[ContinuousScan] RUN refused: {why}")
+            return
+        # Live view for this run, built BEFORE anything is sent (audit A6): if it cannot be
+        # built, nothing has been halted, paused or changed.  The raster fold, or a position
+        # grid for a non-raster path (same map and per-frame mean as replay's Run.frame).
+        blk = self._cs_path_panel.block(spec)
+        try:
+            livegrid = (None if blk["id"] == "raster"
+                        else reconstruct.LiveGrid(blk, npx=spec.bins // 2))
+        except (MemoryError, ValueError) as e:
+            self._cs_status_lbl.setText(f"Cannot run: live view for this path failed ({e})")
+            print(f"[ContinuousScan] RUN refused: live view {e!r}")
+            return
         if self._stab_streaming:
             # Single-reader rule: hand the port from the recording's stream
             # reader to the scan reader (two readers race read() and corrupt
@@ -3411,8 +3733,43 @@ class Widget(QWidget):
             print("[ContinuousScan] port handoff: recording stream reader "
                   "-> scan reader (recording continues)")
             self._pause_stab_stream_for_scan()
+        if "SPTH" in self._fw_caps:
+            # FW 5.7: the firmware refuses SPTH/LFMT while scanning, LRPT > 1 with a
+            # non-raster path, and a non-raster SPTH while LRPT > 1.  So: halt, reset to
+            # LRPT 1 + raster, apply the geometry (LRPT n accepted on the raster), then send
+            # the path, checked by the firmware against the NEW geometry (audit A8).
+            if self._scan_ctrl.is_running():
+                self._scan_ctrl._send("HALT")
+            self.stm.send_cmd("LRPT 1", src="auto")
+            self.stm.send_cmd("SPTH 0 0 0 0 0", src="auto")
         self._on_cs_apply_settings()
+        if "RAMP" in self._fw_caps:
+            # D61/D62: smooth X/Y moves (RUN ramp + offset slew) on/off, every RUN
+            self.stm.send_cmd(f"RAMP {1 if self._cs_smooth_xy.isChecked() else 0}",
+                              src="auto")
+        if "SPTH" in self._fw_caps:
+            # send the path every RUN (the raster too, so the firmware never keeps an old path)
+            for cmd in scan_paths.fw_commands(blk):
+                self.stm.send_cmd(cmd, src="auto")
+            if not self._cs_path_panel.is_default():
+                session_journal.note(f"RUN with experimental scan path {blk['id']} "
+                                     f"{blk['params']} rot {blk['transform']['rotation_deg']} "
+                                     f"seq {blk['sequence']['id']}", src="auto")
+        if "LFMT2" in self._fw_caps:
+            # audit A5: the v2 line frame (ticks, boot, seq, frame, flags, current sums, CRC);
+            # a lossless superset of 'L'
+            self.stm.send_cmd("LFMT 2", src="auto")
+        if "CFGR" in self._fw_caps:
+            # D65: the firmware reports its own settings at RUN and on every change while
+            # busy, tick-stamped (the recording's reference; the GUI's values are intent)
+            self.stm.send_cmd("CFGR 1", src="auto")
         self._cs_frames_since_run = 0
+        self._cs_livegrid = livegrid
+        # audit A12: right-click recenter rotates the clicked offset into the stage frame
+        self._cs_raster.set_scan_transform(blk["transform"]["rotation_deg"])
+        self._cs_raster.clear()
+        if getattr(self, "_cs_range_mon", None) is not None:
+            self._cs_range_mon.reset()
         self._scan_ctrl.start_run()
         self._cs_status_lbl.setText("Running…")
         # Watchdog: if the firmware never streams a frame, say so instead
@@ -3725,6 +4082,10 @@ class Widget(QWidget):
     def _on_ascii_during_scan(self, line: str):
         """ASCII responses arriving while continuous scan is running.
         Parse known prefixes; ignore the rest."""
+        self._note_fw_version(line)
+        if line.startswith("CFG "):
+            self._on_fw_cfg(fw_config.parse_cfg(line))
+            return
         try:
             parsed = self.stm.parse_ascii_line(line)
         except Exception:
@@ -3740,6 +4101,93 @@ class Widget(QWidget):
                     self.stm.status = stm_control.STM_Status.from_list(vals)
                 except ValueError:
                     pass
+
+    def _on_fw_cfg(self, cfg):
+        """D65: the firmware's own settings report.  RUN's report is checked against what the
+        PC sent (intent); any difference is recorded, journalled and shown.  A report showing
+        the scan stopped although the GUI thinks it runs (the firmware refused a change in
+        place) halts the GUI side too."""
+        if not cfg:
+            return
+        mm = None
+        if cfg.get("cmd", "").strip() == "RUN":
+            intent = fw_config.intent_from_sent(getattr(self.stm, "last_sent", {}))
+            spp = self._scan_frame_settings().get("derived_samples_per_pixel")
+            if spp and not intent.get("sppx"):
+                intent["spp"] = int(spp)            # the PC's derivation (CR7) vs the firmware's
+            mm = fw_config.mismatches(cfg, intent)
+            if mm:
+                msg = "firmware differs from the GUI: " + fw_config.summary(mm)
+                print(f"[CFG] {msg}")
+                session_journal.note(msg, src="auto")
+                self._cs_status_lbl.setText("⚠ " + msg)
+                self._cs_status_lbl.setStyleSheet("color:#c05000;font-weight:bold")
+        else:
+            session_journal.note(f"firmware applied {cfg.get('cmd', '').strip()} "
+                                 f"ok={int(bool(cfg.get('ok')))} at tick {cfg.get('t')}",
+                                 src="auto")
+            if (not cfg.get("scan") and not cfg.get("ramping")
+                    and self._scan_ctrl.is_running()):
+                msg = (f"firmware stopped the scan in place on {cfg.get('cmd', '').strip()} "
+                       f"(path cannot change while running): press RUN or Apply")
+                session_journal.note(msg, src="auto")
+                self._scan_ctrl.halt()
+                self._cs_status_lbl.setText("⚠ " + msg)
+        self._frame_logger.on_fw_config(cfg, mm)
+
+    # --- firmware identity + scan path for the recording sidecar (pipeline v2) ---
+    _fw_version = None
+    _fw_caps = frozenset()
+
+    def _cs_ui_spec(self):
+        """(scan_paths.Spec, scan_nm, isr_hz) of the scan the boxes describe now (before
+        Apply): samples/pixel exactly as updateStepSizes() derives it."""
+        sc = self._scan_ctrl
+        isr = float(getattr(self._cal, "control_rate_hz", 25000.0))
+        px = max(2, int(self._cs_pixels.value()))
+        sppx = int(self._cs_spp.value())
+        spp = sppx if sppx > 0 else int(isr / max(self._cs_linerate.value() * px, 1e-9))
+        spp = min(max(spp, 1), 4000)
+        spec = scan_paths.Spec(
+            spp=spp, bins=px, scan_size=sc._nm_to_xy_lsb_span(self._cs_scansize.value()),
+            xo=sc._nm_to_xy_lsb_span(self._cs_xofs.value()),
+            yo=sc._nm_to_xy_lsb_span(self._cs_yofs.value()),
+            line_repeat=int(self._cs_linerepeat.currentData() or 1), tick_us=1e6 / isr)
+        return spec, float(self._cs_scansize.value()), isr
+
+    def _note_fw_version(self, line: str):
+        """Capture a VERS reply (asked only while a reader thread owns the port)."""
+        if line.startswith("QTPANDA-FW"):
+            self._fw_version = line.strip()
+            caps = (self._fw_version.split("CAPS:", 1)[1].split(",")
+                    if "CAPS:" in self._fw_version else [])
+            self._fw_caps = frozenset(c.strip() for c in caps if c.strip())
+            panel = getattr(self, "_cs_path_panel", None)
+            if panel is not None:
+                panel.set_capabilities(self._fw_caps)
+            try:
+                self._frame_logger.set_firmware(self._fw_version)
+            except AttributeError:
+                pass
+
+    def _scan_path_block(self):
+        """scan_paths block for the sidecar: the raster as the firmware runs it (spp from the
+        ISR rate and SPPX, like updateStepSizes), so the recording reconstructs from its own
+        sidecar.  The path, rotation and sequence come from the Scan panel (C1)."""
+        try:
+            st = self._scan_frame_settings()
+            sc = self._scan_ctrl
+            spec = scan_paths.Spec(
+                spp=st["derived_samples_per_pixel"], bins=int(sc.pixels_per_line),
+                scan_size=sc._nm_to_xy_lsb_span(sc.scan_size_nm),
+                xo=sc._nm_to_xy_lsb_span(sc.xo_nm), yo=sc._nm_to_xy_lsb_span(sc.yo_nm),
+                line_repeat=int(getattr(sc, "line_repeat", 1) or 1),
+                tick_us=1e6 / st["isr_rate_hz"])
+            panel = getattr(self, "_cs_path_panel", None)
+            return panel.block(spec) if panel is not None else scan_paths.default_block(spec)
+        except Exception as e:                 # never block a recording on this
+            print(f"[FRAMES] scan_path block unavailable: {e}")
+            return None
 
     def _scan_frame_settings(self):
         """Snapshot everything needed for faithful replay of a frame log."""
@@ -3763,8 +4211,11 @@ class Widget(QWidget):
             "x_offset_nm": sc.xo_nm,
             "y_offset_nm": sc.yo_nm,
             "setpoint_pa": sc.setpoint_pa,
+            "setpoint_lsb": sc._pa_to_setpoint_lsb(sc.setpoint_pa),
             "kp": sc.kp,
             "ki": sc.ki,
+            # CR4: the loop's integral gain per second (Ki is applied per tick)
+            "ki_per_s": float(sc.ki) * isr,
             # firmware derives samples/pixel; clamps to 1..4000 (updateStepSizes)
             "derived_samples_per_pixel": spp,
             "samples_per_pixel_source": spp_src,
@@ -3787,6 +4238,11 @@ class Widget(QWidget):
             "cc_engaged": self.stm.status.is_const_current,
             "calibration": cal,
             "journal": session_journal.active_path(),
+            # D64: the reference frame of the down sweeps (replay + drift tools use it)
+            reconstruct.UPDOWN_KEY: self._cs_raster.updown_cal(),
+            # D61/D62: RUN ramp + offset slew (FW 5.7 RAMP); None = firmware without RAMP
+            "smooth_xy": (self._cs_smooth_xy.isChecked() if "RAMP" in self._fw_caps
+                          else None),
         }
 
     @Slot(bool)
@@ -3796,7 +4252,13 @@ class Widget(QWidget):
         if running:
             self._cs_btn_run.setEnabled(False)
             self._cs_btn_halt.setEnabled(True)
-            path = self._frame_logger.start(self._scan_frame_settings())
+            path = self._frame_logger.start(self._scan_frame_settings(),
+                                            scan_path=self._scan_path_block(),
+                                            firmware=self._fw_version)
+            if not self._fw_version:
+                # the scan reader owns the port now, so the reply cannot
+                # desync the GSTS poll (D42); it lands in _on_ascii_during_scan
+                self.stm.send_cmd("VERS", src="auto")
             print(f"[FRAMES] logging scan frames to {path}")
         else:
             self._cs_btn_run.setEnabled(True)

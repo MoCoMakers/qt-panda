@@ -8,11 +8,18 @@ with the drift model fitted in v1 (model_metrics.json).  T20 = mean line time of
 sample frame is #20's, at the middle of #20.  Display convention: peaks bright (I-10):
 height = -Z, current-like = -error.
 """
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, json
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
 import sys
-QT = "C:/Users/enact/Projects/qt-panda/software/pc/qtpanda"
+QT = (_REPO + "/software/pc/qtpanda")
 sys.path.insert(0, QT + "/replay"); sys.path.insert(0, QT)
 import numpy as np
 from scipy import ndimage as ndi

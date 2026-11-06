@@ -14,6 +14,13 @@ Repeat = Pearson correlation of neighbouring same-direction sweeps after alignme
 correlation on the error channel, the same shift for every channel; Oct 22: report v2's line-by-line
 drift registration).  Up/down = neighbouring up vs down sweep, aligned the same way.
 """
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, sys, json, math
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("QTPANDA_SETTINGS", os.path.join(HERE, "_scratch_settings.ini"))
@@ -143,7 +150,7 @@ def sep24(ids, sp_counts=320, bias=-0.0496):
 
 
 def oct22():
-    SP_DIR = "C:/Users/enact/AppData/Local/Temp/claude/C--Users-enact-Projects-qt-panda/817c62e4-40fb-43d6-a2a9-c40c37909d37/scratchpad"
+    SP_DIR = _os.path.join(_QT, "analysis", "oct22")
     sys.path.insert(0, SP_DIR)
     import v2_core as V
     D = V.D

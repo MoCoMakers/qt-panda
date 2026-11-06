@@ -1,14 +1,15 @@
 """Frozen-reference check after the B5 migration (pipeline v2): the migrated LiveRaster must
 paint exactly what the pre-migration update_line painted.  The reference below is a verbatim
-copy of the old algorithm (buffers only; snapshots and repaint timing are UI)."""
+copy of the old algorithm (buffers only; snapshots and repaint timing are UI), with one
+deliberate change (D64, 2026-10-26): the up/down calibration's column shift no longer wraps
+(np.roll put one edge's pixels on the other edge); vacated columns are NaN."""
 import os
-import tempfile
 
 import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ["QTPANDA_SETTINGS"] = os.path.join(tempfile.mkdtemp(), "test_settings.ini")
+# QTPANDA_SETTINGS: scratch ini inside the repo, set by conftest (never the system temp)
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -29,8 +30,15 @@ def _old_update(state, line_number, z_arr, err_arr):
         row -= dy
         if not (0 <= row < H):
             return
-        if dx:
-            zt = np.roll(zt, -dx); zr = np.roll(zr, -dx); et = np.roll(et, -dx); er = np.roll(er, -dx)
+        if dx:                                         # D64: shift without wrap-around
+            def sh(v):
+                out = np.full(len(v), np.nan, np.float32)
+                if dx > 0:
+                    out[:len(v) - dx] = v[dx:]
+                else:
+                    out[-dx:] = v[:len(v) + dx]
+                return out
+            zt, zr, et, er = sh(zt), sh(zr), sh(et), sh(er)
     for k, v in (("zt", zt), ("zr", zr), ("et", et), ("er", er)):
         state[k][row, :] = v.astype(np.float32)
     state["painted"][row] = True

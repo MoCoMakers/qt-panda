@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build and Discovery Review</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --text: #1d1f21; --muted: #5d6166; --line: #dcdcd8;
+  --accent: #2a7d4b; --amber: #a86a12; --red: #b03a2e; --chip: #eef3ef;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --panel: #1e2125; --text: #e6e6e3; --muted: #a3a7ad; --line: #33373c;
+    --accent: #5cc48a; --amber: #e0a24a; --red: #e4796d; --chip: #23302a;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --panel: #1e2125; --text: #e6e6e3; --muted: #a3a7ad; --line: #33373c;
+  --accent: #5cc48a; --amber: #e0a24a; --red: #e4796d; --chip: #23302a;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.55 "Segoe UI", system-ui, sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 26px; margin: 0 0 4px; }
+h2 { font-size: 19px; margin: 36px 0 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+h3 { font-size: 16px; margin: 18px 0 6px; }
+.sub { color: var(--muted); margin: 0 0 18px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 12px 0; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } }
+figure { margin: 0; }
+figure img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; display: block; }
+figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+.num { font-variant-numeric: tabular-nums; }
+.chip { display: inline-block; background: var(--chip); border-radius: 10px; padding: 1px 8px; font-size: 12px; color: var(--accent); font-weight: 600; }
+.chip.amber { color: var(--amber); }
+.q { border-left: 4px solid var(--amber); }
+.done { border-left: 4px solid var(--accent); }
+ol li, ul li { margin: 4px 0; }
+code { font-family: Consolas, monospace; font-size: 13px; }
+.scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+<h1>Build progress and discovery study</h1>
+<p class="sub">2026-10-24 · branch <code>feature/scan-paths</code> · firmware FW 5.7 written and compile-checked, not flashed · suite 152 passing + the 5 failures that predate this work</p>
+
+<div class="card done">
+<b>New since your feedback:</b> the layout revision (section 1: sidebar at ~14%, bigger live current trace) and the sample-tilt measurement (section 2b: tilt is about 5× the Z drift on Oct 22).
+</div>
+
+<div class="card q">
+<b>Waiting on you</b>
+<ol>
+<li><b>GUI:</b> direction approved. Two small questions remain at the end of section 1.</li>
+<li><b>Calibration sample:</b> buy HOPG or flame-annealed Au(111) on mica? (section 3)</li>
+<li><b>Two build additions</b> from the study: a sweep Z-state classifier and a live out-of-range warning (section 3).</li>
+</ol>
+</div>
+
+<h2>0 · Built (2026-10-25): the real Continuous Scan tab</h2>
+<p>No mockup: the real GUI with FW 5.7 capabilities (as the emulator reports them). The Scan panel unlocks the experimental paths automatically when the firmware reports SPTH; Ki shows its per-second gain; Plane level is in the live toolbar. Right: a Fermat spiral gridded live by position (synthetic surface along the real path map). An end-to-end test drives this GUI over the copilot bridge against the FW 5.7 emulator: open, spiral, RUN, HALT, and checks the firmware commands, the recording and the replay.</p>
+<div class="grid2">
+<figure><img src="built_raster.png" alt="Built tab, raster default"><figcaption><span class="chip">built</span> Raster (default).</figcaption></figure>
+<figure><img src="built_spiral.png" alt="Built tab, spiral live grid"><figcaption><span class="chip amber">built</span> Spiral selected; live view grids by position.</figcaption></figure>
+</div>
+<h2>1 · GUI: the mode-first Scan panel, revised layout</h2>
+<p><b>Revision (your feedback):</b> the legacy sidebar is re-flowed two controls per row (stacked downward) and held to about 14% of the width (265 of 1,880 px; it was ~25%). The freed width goes to the action area, and the live current trace is taller and wider. It is drawn from the real 200 Hz stream of the 12 s before sweep #28 ended. The dense red band is the real behaviour: the current flips between near zero and the rail many times a second, the out-of-range regime from section 2. The sidebar re-flow is real code (<code>layout_compact.py</code>), not a mockup trick, and every control and signal is unchanged.</p>
+<div class="grid2">
+<figure><img src="mock_v2_raster.png" alt="Revised layout, raster">
+<figcaption><span class="chip">revised</span> Raster (default), narrow sidebar, larger current trace.</figcaption></figure>
+<figure><img src="mock_v2_spiral.png" alt="Revised layout, spiral">
+<figcaption><span class="chip amber">revised</span> Fermat spiral (experimental), same layout.</figcaption></figure>
+</div>
+<p class="sub">First version, for comparison:</p>
+<div class="grid2">
+<figure><img src="mock_scan_panel_raster.png" alt="Scan panel mockup, raster default">
+<figcaption><span class="chip">default</span> Raster: today's scan. Rotation and sequence greyed out until the firmware supports them.</figcaption></figure>
+<figure><img src="mock_scan_panel_spiral.png" alt="Scan panel mockup, Fermat spiral">
+<figcaption><span class="chip amber">experimental</span> Fermat spiral, 128 turns, out and back in. Marked “needs FW 5.7, not yet bench-verified”.</figcaption></figure>
+</div>
+
+<div class="card scroll">
+<table>
+<tr><th>Derived (read-only)</th><th>Raster</th><th>Spiral</th></tr>
+<tr><td>Realised line rate</td><td class="num">10.28 Hz (19 samples/px)</td><td class="num">10.28 Hz</td></tr>
+<tr><td>Frame time</td><td class="num">49.8 s</td><td class="num">49.8 s</td></tr>
+<tr><td>Tip speed, median</td><td class="num">630 nm/s</td><td class="num">342 nm/s</td></tr>
+<tr><td>Pixel size</td><td class="num">117 pm · 2.5 px per Au atom spacing</td><td class="num">same</td></tr>
+<tr><td>Coverage</td><td class="num">100%</td><td class="num">74% (a disc can cover at most 78.5%)</td></tr>
+<tr><td>Drive near the 158.7 Hz resonance</td><td class="num">15th harmonic, 154.2 Hz, −47 dB</td><td class="num">−112 dB (none)</td></tr>
+</table>
+</div>
+
+<div class="card q">
+<b>Remaining GUI questions</b>
+<ol>
+<li>Non-raster modes before the firmware reports the capability: shown but disabled with the reason (my default), or hidden?</li>
+<li>CR4: show Ki in 1/s in the Feedback box, raw firmware value in a tooltip, both recorded. OK?</li>
+</ol>
+</div>
+
+<h2>2 · Discovery study: what limits the images</h2>
+<p>Read-only reprocessing of all 32 recordings (4,342 sweeps), plus the simulator and the literature. Full write-up: <code>software/pc/qtpanda/analysis/sysid/SYSID_RESULTS.md</code>.</p>
+
+<div class="card done">
+<b>The headline:</b> the limit is the junction, not the settings. The surface relief is larger than the tip's working height window (about 3 Å), so for most of each constant-current scan the current is out of range. Measured per pixel on the good-tip sets #1586–#1599 and #1802–#1812: about half the pixels have no current and a further 20–30% are clipped. <i>(Corrected 2026-10-25: across all Sep 24 tracking sweeps the median is 55% no current but only 6% clipped. The study's “40–45% of ticks” is a different measure: per tick, in simulation.)</i>
+</div>
+
+<h3>Findings</h3>
+<ol>
+<li><b>Corrected (your answer): the loaded sample is Au(111)</b> and calibration uses it; the study's gold-leaf reading came from an older prep note. Original text, for the record: <s>The sample isn't a crystalline reference.</s> The repo's prep notes say it is 24-karat gold leaf on a nickel-plated magnet, in air, not annealed. Don't expect the lattice or herringbone; monatomic steps are plausible.</li>
+<li><b>The firmware feedback loop is understood exactly.</b> Pixel-to-pixel Z change = samples-per-pixel × KIGA × mean error, R² = 0.998 on every constant-current recording. It also confirms 19 samples/pixel on Oct 22.</li>
+<li><b>The Sep 24 “dome” is the loop integrating the out-of-range error</b> (figure below).</li>
+<li><b>Settings alone can't fix it.</b> In simulation, about 40–45% of ticks carry no height information at every line rate and gain tried. Real data agree: the valid share falls as line rate rises.</li>
+<li><b>Doubling the simulator's relief reproduces the real regime</b> (51% no current / 21% clipped vs real 50% / 27%). Earlier simulator truths came from the saturating error channel and were too gentle.</li>
+<li><b>Status flags misled on Sep 24:</b> 276 sweeps flagged constant current had Z pinned at full extension, with no signal. The good-tip set (#1572–#1957, including #1586 and #1808) is genuine, so the main earlier results stand.</li>
+<li><b>Two earlier conclusions need caveats:</b> PR1's constant-height evidence rests on very few usable sweeps, and constant-current up/down shifts are partly produced by saturation, so they aren't clean position measurements.</li>
+</ol>
+
+<figure class="card"><img src="dome.png" alt="Real Z lag profile vs Z rebuilt from the error channel, and no-current and clipped shares along the line">
+<figcaption><b>Right (#1802–#1812, 202 lines/s):</b> the real Z lag profile and Z rebuilt from the error alone lie on top of each other (correlation 0.99999), so the dome is the loop integrating the error. <b>Bottom:</b> shares of no-current and clipped pixels along the line; high on both sides. <b>Left (#1586–#1599):</b> group average across a mid-file line-rate change (samples/pixel changed), so the rebuilt scale differs; per sweep the study gets the same peak-to-peak (947 vs 947).</figcaption>
+</figure>
+
+<h3>The junction window (from the measured offset and clip, assuming κ = 1.025 Å⁻¹)</h3>
+<div class="card scroll">
+<table>
+<tr><th>Setpoint</th><th>Far side now</th><th>Far side with offset fix (F4)</th><th>Close side</th><th>Total now / F4</th></tr>
+<tr class="num"><td>100 pA</td><td>none (trap)</td><td>0.23 Å</td><td>3.38 Å</td><td>— / 3.61 Å</td></tr>
+<tr class="num"><td>200 pA</td><td>0.07 Å</td><td>0.57 Å</td><td>3.04 Å</td><td>3.12 / 3.61 Å</td></tr>
+<tr class="num"><td>500 pA</td><td>0.52 Å</td><td>1.01 Å</td><td>2.60 Å</td><td>3.12 / 3.61 Å</td></tr>
+<tr class="num"><td>1000 pA</td><td>0.86 Å</td><td>1.35 Å</td><td>2.26 Å</td><td>3.12 / 3.61 Å</td></tr>
+</table>
+</div>
+
+<h3>What reliable reconstruction needs, most important first</h3>
+<ol>
+<li>Current kept in range (relief and tracking error within ~3 Å).</li>
+<li>An exact loop and timing model. We have it; v2 ticks make timing exact.</li>
+<li>True lateral positions. Needs a known-pitch sample.</li>
+<li>Drift registration. Measured, cheap.</li>
+<li>Z scale. Only for absolute heights.</li>
+<li>Preamp bandwidth. Minor.</li>
+<li>ADC noise. Irrelevant.</li>
+</ol>
+
+<h2>2b · Sample tilt: expected, measured, kept apart from Z drift</h2>
+<div class="card done">
+<p>Your point: almost every sample sits at a slight slope, and it is easy to mistake for thermal Z drift. Now built in:</p>
+<ul>
+<li><b>How they separate:</b> image rows are physical rows. A tilt gives the same row slope in an up sweep and the following down sweep. A Z drift adds slope with opposite sign, because time runs with the rows going up and against them coming down. So tilt = average of the two slopes; Z drift = half the difference ÷ time per row. Along X a line takes milliseconds, so the X slope is tilt.</li>
+<li><b>Stored per sweep</b> in the replay index (v4), with a <b>plane level</b> display option shared by live view and replay (off by default), and a tilt term in the simulator.</li>
+</ul>
+</div>
+<div class="card scroll">
+<table>
+<tr><th>Day (sweeps where Z was tracking)</th><th>Tilt along X</th><th>Tilt along Y</th><th>Z drift</th><th>Across one sweep</th><th>Sign consistent</th></tr>
+<tr class="num"><td>Oct 22 (23 pairs)</td><td>+22 units/px</td><td>−95 units/px</td><td>+185 units/s</td><td><b>tilt ~26,700 vs Z drift ~5,200 units</b></td><td>91%</td></tr>
+<tr class="num"><td>Sep 24 (1,520 pairs)</td><td>≈0</td><td>−22 units/px</td><td>≈0 (wide spread)</td><td>tilt ~22,200 vs Z drift ~3,200 units</td><td>61% (many areas, tip changes)</td></tr>
+</table>
+</div>
+<p class="sub">Raw 20-bit Z units. Caveats: frozen or railed sweeps give zero slope and are excluded here (the proposed Z-state classifier will gate this automatically). Anything that depends on the physical row identically in both directions (Y nonlinearity, slow-axis hysteresis shape) is folded into “tilt” until a calibration sample separates it.</p>
+
+<h2>3 · Decisions and build additions</h2>
+<div class="card q">
+<ol>
+<li><b>Calibration sample.</b> HOPG is cheap and standard for STM in air (0.246 nm lattice, 3.35 Å steps). Flame-annealed Au(111) on mica is the gold alternative. Either unlocks lateral scale, hysteresis and a reference truth: the largest remaining unknowns. Needs a purchase.</li>
+<li><b>Sweep Z-state classifier</b> (active / clamped / frozen / retracted + in-range current share), shown in replay labels and live status. Deterministic, from GUI actions (D40).</li>
+<li><b>Live warning</b> when the no-current or clipped share is high, so out-of-range scanning is visible while it happens.</li>
+</ol>
+</div>
+
+<h2>4 · What else landed since your last review</h2>
+<div class="card done">
+<ul>
+<li><b>Replay index fix (CN6):</b> recordings that changed pixels per line mid-scan were folded at the wrong height (6 recordings). Fixed; sweep numbers you've cited (#20, #22, #1586, #1808) still point at the same data. Only the mis-folded stretches get suffixes such as #870a / #871+2. Sweeps more than 30% off their expected line rate are flagged (Sep 24: 31; Oct 22: 0).</li>
+<li><b>Shared reconstruction (B6):</b> live view and replay now use one set of display options. A session painted live and replayed from disk gives identical rows (tested on the emulator, both frame formats).</li>
+<li><b>Bench validation list:</b> <code>docs/test-plans/bench-validation-fw57.md</code>, every check that needs the rig, in run order, including the study's ranked tests.</li>
+<li><b>Earlier today:</b> FW 5.7 written and compile-clean; emulator mirrors it; PC reads, logs and times the v2 frames.</li>
+</ul>
+</div>
+</main>
+</body>
+</html>

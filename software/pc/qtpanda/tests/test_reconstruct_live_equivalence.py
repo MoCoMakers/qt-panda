@@ -2,13 +2,11 @@
 buffers exactly (with and without drift correction), and the shared display functions reproduce
 LiveRaster's transforms.  Runs the real widget offscreen with an isolated settings file."""
 import os
-import tempfile
 
 import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ["QTPANDA_SETTINGS"] = os.path.join(tempfile.mkdtemp(), "test_settings.ini")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 

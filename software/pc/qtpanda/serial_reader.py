@@ -1,6 +1,67 @@
 import struct
+from dataclasses import dataclass
+from typing import Optional
+
 import numpy as np
 from PySide6.QtCore import QThread, Signal
+
+import frame_crc
+
+
+@dataclass
+class LineRecord:
+    """One scan line as received.  fmt 1 ('L'): line, z, err only.  fmt 2 ('V', FW 5.7 LFMT 2):
+    also the firmware tick of the first sample, boot ID, sequence, frame, path, flags, the
+    per-bin signed-current sums and tick classes, and the torn status (pipeline v2, D43)."""
+    line: int
+    z: np.ndarray
+    err: np.ndarray
+    fmt: int = 1
+    tick: Optional[int] = None
+    boot: Optional[int] = None
+    seq: Optional[int] = None
+    frame: Optional[int] = None
+    path_id: Optional[int] = None
+    flags: Optional[int] = None
+    sum_adc: Optional[np.ndarray] = None
+    sum_log: Optional[np.ndarray] = None
+    n_valid: Optional[np.ndarray] = None
+    n_clip: Optional[np.ndarray] = None
+    n_lost: Optional[np.ndarray] = None
+    torn: Optional[bool] = None
+    crc_ok: Optional[bool] = None                  # 'V' CRC-16 verified (D51)
+
+
+V_HEAD = struct.Struct('>HHIHHHBB')       # line, bins, tick, boot, seq, frame, path_id, flags
+# 'V' header flags (FW 5.7)
+FLAG_TRANSPOSED = 0x01                    # cross-hatch odd frame
+FLAG_LINE_REPEAT = 0x02                   # sums cover the final pass of LRPT > 1
+FLAG_ROTATED = 0x04                       # SROT rotation active
+FLAG_OFFSET_SLEW = 0x08                   # XOFS/YOFS slewed during this line (F5): the scan
+                                          # centre moved while the line was recorded
+
+
+def decode_v_frame(head: bytes, payload: bytes, status: int, crc_ok=None) -> LineRecord:
+    """Decode a 'V' frame from its 16 header bytes (after the magic), its 22*N payload bytes
+    and the status byte.  Pure — unit-testable."""
+    line, n, tick, boot, seq, frame, path_id, flags = V_HEAD.unpack(head)
+    o = 0
+
+    def take(dt, size):
+        nonlocal o
+        a = np.frombuffer(payload[o:o + size * n], dtype=dt)
+        o += size * n
+        return a
+
+    z = take('>i4', 4).astype(np.int32)
+    err = take('>i4', 4).astype(np.int32)
+    sum_adc = take('>i4', 4).astype(np.int32)
+    sum_log = take('>i4', 4).astype(np.int32)
+    n_valid = take('>u2', 2).astype(np.uint16)
+    n_clip = take('>u2', 2).astype(np.uint16)
+    n_lost = take('>u2', 2).astype(np.uint16)
+    return LineRecord(line, z, err, 2, tick, boot, seq, frame, path_id, flags,
+                      sum_adc, sum_log, n_valid, n_clip, n_lost, bool(status & 1), crc_ok)
 
 
 # Raw ISR-tap sample layout inside an 'R' frame: interleaved, big-endian.
@@ -30,10 +91,13 @@ class SerialReaderThread(QThread):
       0x4C ('L') — continuous-scan line frame (binary)
       0x4D ('M') — lock-in dI/dV point (binary)
       0x53 ('S') — push-mode status frame (binary, STRM command)
+      0x56 ('V') — FW 5.7 line frame v2 (LFMT 2): emitted as lineRecord AND
+                   as lineFrame(line, z, err), so v1 consumers are unchanged
       other      — ASCII line, emitted as-is via asciiLine
     """
 
     lineFrame   = Signal(int, object, object)  # (line_number, z_arr, err_arr)
+    lineRecord  = Signal(object)               # LineRecord for every 'L' and 'V' frame
     lockInPoint = Signal(int, int, int, int)   # (point_idx, bias_lsb, in_phase, quad)
     statusFrame = Signal(int, int, int, int, int, int)
     # (time_millis, adc, dac_z, bias, steps, flags)
@@ -106,7 +170,31 @@ class SerialReaderThread(QThread):
                 split = 4 * pixels_per_line
                 z_arr   = np.frombuffer(payload[:split],  dtype='>i4').astype(np.int32)
                 err_arr = np.frombuffer(payload[split:],  dtype='>i4').astype(np.int32)
+                # record first: the logger listens on lineRecord, and a frame is
+                # on disk before the raster (lineFrame) draws it
+                self.lineRecord.emit(LineRecord(line_number, z_arr, err_arr))
                 self.lineFrame.emit(line_number, z_arr, err_arr)
+
+            # ----------------------------------------------------------------
+            # Binary 'V' frame — FW 5.7 line frame v2 (LFMT 2)
+            # ----------------------------------------------------------------
+            elif magic == 0x56:
+                head = self._read_exact(16)
+                if len(head) < 16:
+                    break
+                bins = struct.unpack('>H', head[2:4])[0]
+                if bins == 0 or bins > 2048:        # same desync guard as 'L'
+                    continue
+                payload = self._read_exact(22 * bins)
+                tail = self._read_exact(4)          # status, CRC-16 (BE), 0x0A
+                if len(payload) < 22 * bins or len(tail) < 4:
+                    break
+                crc = frame_crc.crc16(payload, frame_crc.crc16(b"V" + head))
+                crc_ok = frame_crc.crc16(tail[:1], crc) == ((tail[1] << 8) | tail[2])
+                rec = decode_v_frame(head, payload, tail[0], crc_ok)
+                self.lineRecord.emit(rec)               # recorded either way (flagged)
+                if crc_ok:                              # never drawn when damaged in transit
+                    self.lineFrame.emit(rec.line, rec.z, rec.err)
 
             # ----------------------------------------------------------------
             # Binary 'M' frame — lock-in dI/dV point

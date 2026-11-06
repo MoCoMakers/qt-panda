@@ -34,7 +34,7 @@ def fold_frame(lines, image_height, forward_only=True):
     forward_only (default): keep only the ascending pass, matching what the
     live raster displays.  Letting the descending pass overwrite made each
     frame a patchwork of two lateral registrations (the up/down offset the
-    Drift-corr X/Y spinboxes exist to correct) — stacking those blurred
+    Down-sweep shift (display) X/Y spinboxes exist to correct) — stacking those blurred
     the superscan into smooth blobs while the live panel stayed sharp
     (diagnosed 2026-07-31)."""
     H = image_height

@@ -35,6 +35,9 @@ PHYS = dict(
     drift_nm_s=(0.0, -0.066), # X-Y stage drift, sample relative to scan frame (Oct 22: content
                               #   moves up the frame at 66 pm/s; up = -y in image rows)
     zdrift_A_s=0.0,           # Z drift (Å/s) of the surface away from the tip; set per run
+    tilt_A_per_nm=(0.0, 0.0), # sample tilt (Å of height per nm along x, y). Almost every sample
+                              #   sits at a slight slope (operator 2026-10-24); with X-Y stage drift it
+                              #   produces a Z ramp that looks like Z drift unless modelled (D48)
     preamp_hz=6000.0,         # preamp bandwidth: PR1 (2026-10-23) bounds f3dB >= ~6-16 kHz from real edge
                               #   widths; the earlier 400 Hz guess is ruled out (DECISIONS A4)
     adc_noise=4.0,            # counts rms (loop_sim calibration)
@@ -202,7 +205,9 @@ def simulate(truth, block, scan_nm, phys=PHYS, loop=LOOP, frames=(0,), seed=1, t
             xa, ya = xc.astype(float), yc.astype(float)
         tsec = t0_s + (f * spec.ticks_per_frame + n) * phys["tick_us"] * 1e-6
         dx, dy = phys["drift_nm_s"]
-        hs_all.append(truth.at(xa - dx * tsec, ya - dy * tsec) - phys["zdrift_A_s"] * tsec)
+        xs_, ys_ = xa - dx * tsec, ya - dy * tsec          # sample-frame position
+        tlx, tly = phys.get("tilt_A_per_nm", (0.0, 0.0))
+        hs_all.append(truth.at(xs_, ys_) + tlx * xs_ + tly * ys_ - phys["zdrift_A_s"] * tsec)
         per.append((f, tsec, xc, yc, xa, ya))
     hs_cat = np.concatenate(hs_all)
     zt_all, et_all, hc_all = run_loop(hs_cat, phys, loop, g, seed)

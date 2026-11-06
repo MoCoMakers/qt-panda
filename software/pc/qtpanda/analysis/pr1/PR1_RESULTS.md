@@ -43,3 +43,10 @@ Median 10–90% edge width perpendicular to the edge, over hundreds to ~1,400 ed
 - **Unreliable groups:** two groups gave implausible values and are excluded (15 ms constant height: +79 px; 20 ms CC: +18.5 px with only 114 edges). Whole-line correlation can lock onto the wrong feature at large lags.
 - **Y widths not usable:** Y-direction widths are unreliable as an intrinsic reference (they often fit row-to-row steps), so the bound uses X widths alone. That is conservative.
 - **Groups not comparable:** they differ in area, day and tip state.
+
+## Addendum 2026-10-25 (re-validation RV3)
+
+Quality labels now exist per sweep (`analysis/revalidation/REVALIDATION.md`, RV3):
+- **"The shift is present at constant height (−2.7 nm)" is unsupported:** the 31 ms constant-height group has 3.8% of pixels in range; the 15 ms group is railed (0%).
+- The one CC group with the current mostly in range (20 ms, 93%) is the group excluded above as unreliable, and its sign is opposite to the rest. Re-measure the trace/retrace shift on in-range edges only before using it for a correction.
+- The edge-width bound (preamp ≥ 6-16 kHz) was not re-measured; it was computed mostly on saturated edges (in range 14-68% in the other CC groups).

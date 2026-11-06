@@ -64,3 +64,8 @@ Scripts:
 - Two usable constant-height frames: the central value is uncertain by a factor of ~2.
 - Segment cross-correlation on images dominated by lag patterns is fragile. Values at the search limit were rejected, but the remaining CC error-channel profiles still mix lag with position error.
 - The firmware version for the Sep 24 good-tip run is not recorded.
+
+## Addendum 2026-10-25 (re-validation RV2)
+
+- The constant-height frames #931-#932 (Sep 24) have 99.8-100% of pixels in range: the ~3% mid-line separation was measured on in-range current and **stands**.
+- The CC error-dome sweeps have only 11-28% (Sep 24 #1572-#1586) and 14-20% (Oct 22) in range: dome and trace/retrace-shift readings from them are saturated-regime results. Details: `analysis/revalidation/REVALIDATION.md`.

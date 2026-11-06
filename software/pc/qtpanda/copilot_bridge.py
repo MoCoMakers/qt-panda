@@ -35,6 +35,13 @@ Endpoints (all JSON):
                           leSteps (omitted = keep screen value), clicks
                           Auto Approach
   POST /cc                {"on": true, "target": 300}    clicks CC On / CC Off
+  GET  /scan/path         the Scan panel's path: id, params, rotation, sequence,
+                          firmware capabilities, the problem blocking RUN (if any),
+                          and the SPTH/SROT/SSEQ commands RUN would send
+  POST /scan/path         {"path": "spiral_fermat", "params": {...},
+                          "rotation_deg": 0, "sequence": "none"|"crosshatch"}
+                          sets the Scan panel (experimental paths need SPTH)
+  POST /scan/run          {"mode": "cc"|"ch", "path": {...optional, as /scan/path}}
 
   ALL actuation is GUI-first: endpoints drive the real on-screen widgets and
   click the real buttons, so agent actions run the identical handler path as
@@ -228,6 +235,7 @@ class CopilotBridge:
                                  "trace": traceback.format_exc()}, 500)
 
             # ---- GET routes -------------------------------------------
+            # (scan path summary: see scan_path_summary below)
             def _route_get(self):
                 path, _, query = self.path.partition("?")
                 params = dict(kv.split("=", 1) for kv in query.split("&")
@@ -257,6 +265,9 @@ class CopilotBridge:
                 elif path == "/frames/status":
                     self._reply(bridge.invoker.run(
                         lambda: bridge.widget._frame_logger.status()))
+                elif path == "/scan/path":
+                    self._reply(bridge.invoker.run(
+                        lambda: scan_path_summary(bridge.widget)))
                 elif path == "/raw/status":
                     self._reply(bridge.invoker.run(
                         lambda: bridge.widget._raw_logger.status()))
@@ -379,7 +390,17 @@ class CopilotBridge:
                         cmd = str(body.get("cmd", "")).strip()
                         if not cmd:
                             raise ValueError("missing 'cmd'")
-                        NO_GUI = ("STRM", "RAWD", "SPPX", "VERS", "SETD",
+                        if cmd.upper().startswith("SETD"):
+                            # P8: the ISR rate has a GUI source (calibration
+                            # control_rate_hz): go through it, so Ki is rescaled
+                            # and SETD + KIGA are sent together (or refused while
+                            # scanning).
+                            w.stm.src_override = "agent"
+                            try:
+                                return dict(w.set_isr_from_setd(int(cmd.split()[1])), cmd=cmd)
+                            finally:
+                                w.stm.src_override = None
+                        NO_GUI = ("STRM", "RAWD", "SPPX", "VERS",
                                   "DIAG")   # FW 5.4 ISR self-timing report
                         if not cmd.upper().startswith(NO_GUI):
                             raise PermissionError(
@@ -453,7 +474,17 @@ class CopilotBridge:
                         logger.info("[copilot] Stop click")
                         agent_click(w.ui.cmdStop)
                         return {"ok": True}
+                    if path == "/scan/path":
+                        err = set_scan_path(w, body)
+                        if err:
+                            return {"ok": False, "error": err}
+                        logger.info(f"[copilot] scan path {body}")
+                        return {"ok": True, **scan_path_summary(w)}
                     if path == "/scan/run":
+                        if isinstance(body.get("path"), dict):
+                            err = set_scan_path(w, body["path"])
+                            if err:
+                                return {"ok": False, "error": err}
                         # F1: explicit mode when feedback is off.
                         mode = body.get("mode")
                         if (not w.stm.status.is_const_current
@@ -474,7 +505,8 @@ class CopilotBridge:
                                     "status": w._cs_status_lbl.text()}
                         return {"ok": w._scan_ctrl.is_running(),
                                 "status": w._cs_status_lbl.text(),
-                                "frames": w._frame_logger.status()}
+                                "frames": w._frame_logger.status(),
+                                "scan_path": scan_path_summary(w)}
                     if path == "/scan/halt":
                         logger.info("[copilot] scan HALT")
                         w.stm.src_override = "agent"
@@ -609,3 +641,37 @@ class CopilotBridge:
 def start(widget, port=DEFAULT_PORT):
     """Create and start the bridge (call from the Qt main thread)."""
     return CopilotBridge(widget).start(port)
+
+
+# ------------------------------------------------------------------ scan path (pipeline v2 C5)
+def scan_path_summary(w):
+    """What the Scan panel describes, and what RUN would do with it."""
+    import scan_paths
+    panel = w._cs_path_panel
+    spec, scan_nm, isr = w._cs_ui_spec()
+    out = {"path": panel.path(), "params": panel.params(),
+           "rotation_deg": panel.sb_rot.value(),
+           "sequence": "crosshatch" if panel.cmb_seq.currentIndex() == 1 else "none",
+           "capabilities": sorted(w._fw_caps), "firmware": w._fw_version,
+           "problem": panel.problem(spec)}
+    if panel.path() != "custom":
+        block = panel.block(spec)
+        out["fw_commands"] = (scan_paths.fw_commands(block) if "SPTH" in w._fw_caps else [])
+        out["spec"] = block["spec"]
+    return out
+
+
+def set_scan_path(w, body):
+    """Set the Scan panel from a JSON body; returns an error text or None."""
+    panel = w._cs_path_panel
+    key = str(body.get("path", "raster"))
+    if w._scan_ctrl.is_running():
+        return "scan is running: HALT first (the path cannot change mid-scan)"
+    if key != "raster" and "SPTH" not in w._fw_caps:
+        return "firmware does not report SPTH (FW 5.7): experimental paths unavailable"
+    try:
+        panel.set_path(key, body.get("params") or {}, float(body.get("rotation_deg", 0.0)),
+                       str(body.get("sequence", "none")))
+    except ValueError as e:
+        return str(e)
+    return None

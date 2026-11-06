@@ -1,7 +1,14 @@
 """KIGA sweep report with drift compensation as the first pass -> KIGA-SWEEP-2026-10-22.html"""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, json, base64
 HERE = os.path.dirname(os.path.abspath(__file__)); F = os.path.join(HERE, "morph_report")
-OUT = "C:/Users/enact/Projects/qt-panda/TeamUpdate/data/2026-Oct-22/KIGA-SWEEP-2026-10-22.html"
+OUT = (data_paths.DATA_ROOT + "/2026-Oct-22/KIGA-SWEEP-2026-10-22.html")
 img = lambda n: "data:image/png;base64," + base64.b64encode(open(os.path.join(F, n), "rb").read()).decode()
 k = json.load(open(os.path.join(F, "kiga_dc.json")))
 G = k["gain"]; X = k["cross_gain"]

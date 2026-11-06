@@ -1,5 +1,6 @@
 from typing import Optional
 from PySide6.QtCore import QObject, Signal, Slot
+import fw_args
 import stm_control
 from calibration import Calibration
 from serial_reader import SerialReaderThread
@@ -18,6 +19,7 @@ class ScanController(QObject):
     """
 
     lineReady    = Signal(int, object, object)  # (line_number, z_arr, err_arr)
+    recordReady  = Signal(object)               # serial_reader.LineRecord (v1 and v2 frames)
     lockInPoint  = Signal(int, int, int, int)   # (idx, bias_lsb, in_phase, quad)
     asciiLine    = Signal(str)                  # passthrough for status/IV/etc.
     statusFrame  = Signal(int, int, int, int, int, int)  # passthrough 'S' frames
@@ -28,6 +30,7 @@ class ScanController(QObject):
     zUpdated     = Signal(int)                  # latest Z as 16-bit DAC code (0..65535)
     engaged      = Signal()
     retracted    = Signal()
+    halted       = Signal()                     # every HALT, whoever sent it (P3)
     runningChanged = Signal(bool)               # True when scan stream is live
 
     # Sigma-delta shift: 20-bit z_pos → 16-bit DAC code (POSITION_BITS-DAC_BITS).
@@ -126,6 +129,7 @@ class ScanController(QObject):
                 self._reader.wait(2000)
             try:
                 self._reader.lineFrame.disconnect()
+                self._reader.lineRecord.disconnect()
                 self._reader.lockInPoint.disconnect()
                 self._reader.asciiLine.disconnect()
                 self._reader.statusFrame.disconnect()
@@ -136,6 +140,7 @@ class ScanController(QObject):
 
         self._reader = SerialReaderThread(self._stm.stm_serial)
         self._reader.lineFrame.connect(self._on_line_frame)
+        self._reader.lineRecord.connect(self.recordReady)
         self._reader.lockInPoint.connect(self.lockInPoint)
         self._reader.asciiLine.connect(self.asciiLine)
         # Signal-to-signal: re-emitted on the reader thread, so a
@@ -182,6 +187,7 @@ class ScanController(QObject):
         """Send HALT and stop the background reader thread."""
         self._send('HALT')
         self._stop_reader()
+        self.halted.emit()
 
     @Slot()
     def engage(self):
@@ -247,12 +253,12 @@ class ScanController(QObject):
     @Slot(float)
     def set_kp(self, v: float):
         self.kp = v
-        self._send(f'KPGA {v}')
+        self._send(f'KPGA {fw_args.fw_float(v)}')
 
     @Slot(float)
     def set_ki(self, v: float):
         self.ki = v
-        self._send(f'KIGA {v}')
+        self._send(f'KIGA {fw_args.fw_float(v)}')
 
     # -------------------------------------------------------------------------
     # Reader accessor (for bytes_pending display)

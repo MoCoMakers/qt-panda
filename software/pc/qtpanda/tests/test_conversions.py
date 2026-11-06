@@ -17,7 +17,7 @@ from scan_controller import ScanController
 
 def test_calibration_defaults_loaded():
     c = calibration.Calibration()
-    assert len(calibration.FIELDS) == 10
+    assert set(calibration.FIELDS) == set(calibration._DEFAULTS)   # every field has a default
     for name in calibration.FIELDS:
         assert getattr(c, name) == calibration._DEFAULTS[name]
 

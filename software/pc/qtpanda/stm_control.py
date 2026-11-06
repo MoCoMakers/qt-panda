@@ -28,6 +28,10 @@ _file_handler.setFormatter(formatter)
 if not any(isinstance(h, logging.FileHandler) for h in logger.handlers):
     logger.addHandler(_file_handler)
 
+# Bias the firmware sets at power-on and RSET: +40 mV (operator 2026-10-30).
+# Mirrors BIAS_DEFAULT_DAC in stm_firmware.hpp — keep the two equal.
+BIAS_DEFAULT_DAC = 32331
+
 @dataclass
 class STM_Status:
     bias: int = 0
@@ -152,6 +156,7 @@ class STM(object):
     def __init__(self, device=None):
         self.is_opened = False
         self.busy = False
+        self.setpoint_lsb_sent = None   # last SETP/CCON sent on this connection (P5)
         # Consecutive unparseable GSTS replies - drives the one-shot
         # "power cycle the microcontroller?" hint (see get_status).  A
         # firmware left mid-binary-dump by a crashed session (e.g. the
@@ -184,7 +189,7 @@ class STM(object):
     def open(self, device):
         logger.info(f"OPEN attempt  device={device}")
         try:
-            if device == "EMU":
+            if device in ("EMU", "EMU56"):   # EMU56: the emulator in FW 5.6 mode (tests)
                 # Opt-in software firmware emulator (no hardware). Dev/test
                 # aid living beside the code in ./emulator/ (repo-excluded);
                 # imported lazily so shippable code never depends on it and
@@ -202,7 +207,18 @@ class STM(object):
                         "device 'EMU' requested but the emulator harness is not "
                         "available (dans-software-port/emulator/ is excluded from "
                         "the public repo)") from exc
-                self.stm_serial = EmulatedSerial(timeout=1)
+                self.stm_serial = EmulatedSerial(
+                    timeout=1, fw="5.6" if device == "EMU56" else "5.7")
+            elif device == "EMUFW":
+                # Firmware-in-the-loop: the real FW 5.7 C++ built for this PC
+                # (software/firmware/host, emulator/firmware_host.py).
+                import sys
+                _emu_dir = os.path.normpath(os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "emulator"))
+                if _emu_dir not in sys.path:
+                    sys.path.insert(0, _emu_dir)
+                from firmware_host import FirmwareHostSerial
+                self.stm_serial = FirmwareHostSerial(timeout=1)
             elif "://" in device:
                 # pyserial URL handler, e.g. socket://127.0.0.1:9000 - how the
                 # docker software-mockup emulator is reached from the host
@@ -214,6 +230,8 @@ class STM(object):
             logger.error(f"OPEN failed  device={device}  ({e})")
             raise
         self.is_opened = True
+        self.setpoint_lsb_sent = None
+        self.last_sent = {}
         # Purge stale RX bytes (e.g. binary debris from a previous session's
         # crash mid-stream): garbage here made the STRM startup watchdog
         # falsely conclude "old firmware" and lock the whole session to the
@@ -312,6 +330,22 @@ class STM(object):
             if not cmd.strip().upper().startswith("GSTS"):
                 session_journal.log_command(cmd, src=src)
             self._track_xy(cmd)
+            self._track_setpoint(cmd)
+            # D65: last argument sent per command = the PC's intent, checked against the
+            # firmware's CFG report (fw_config.mismatches)
+            c = cmd.strip()
+            if len(c) >= 3:
+                self.last_sent[c[:4].upper().ljust(4)] = c[4:].strip()
+
+    last_sent = {}
+
+    def _track_setpoint(self, cmd):
+        # P5: the setpoint the firmware regulates to = the last SETP/CCON sent, parsed exactly
+        # like the replay index parses the journal, so live and replay quality labels agree.
+        import reconstruct
+        v = reconstruct.setpoint_lsb_of_cmd(cmd)
+        if v:
+            self.setpoint_lsb_sent = v
 
     def _track_xy(self, cmd):
         # Pushed 'S' frames carry no X/Y, and while STRM owns the port (i.e.
@@ -519,7 +553,8 @@ class STM(object):
         self.send_cmd(f"CCOF")
 
     def set_pid(self, Kp, Ki, Kd):
-        self.send_cmd(f"PIDS {Kp} {Ki} {Kd}")
+        import fw_args
+        self.send_cmd("PIDS " + " ".join(fw_args.fw_float(g) for g in (Kp, Ki, Kd)))
 
     def set_settle(self, x,y,z,bias):
         self.send_cmd(f"SETL {x} {y} {z} {bias}")

@@ -56,6 +56,7 @@ def _sin_table():
 
 
 SIN_TABLE = _sin_table()           # frozen by tests (sha256); the firmware embeds the same values
+_SIN_DIFF = np.diff(SIN_TABLE)     # b - a per interval (same integers, one gather fewer)
 
 
 def sin_q15(phase):
@@ -63,8 +64,7 @@ def sin_q15(phase):
     p = np.asarray(phase, dtype=np.int64) & (TURN - 1)
     i = p >> (32 - SIN_BITS)
     f = (p >> (32 - SIN_BITS - 16)) & 0xFFFF
-    a, b = SIN_TABLE[i], SIN_TABLE[i + 1]
-    return a + (((b - a) * f) >> 16)
+    return SIN_TABLE[i] + ((_SIN_DIFF[i] * f) >> 16)
 
 
 def cos_q15(phase):
@@ -329,15 +329,63 @@ def frame_ticks(block, frame=0):
     return n, x, y
 
 
-def reconstruct(block, frame=0):
+MAP_CHUNK_TICKS = 1 << 16          # ticks per work unit of bin_sums (cache-sized; bounds memory)
+
+
+def bin_sums(block, workers=None, chunk_ticks=MAP_CHUNK_TICKS):
+    """Exact integer sums of the commanded (x, y) over every bin's spp ticks, frame-0 orientation
+    (no transpose), as (segments, bins) int64 arrays.  Streams the frame in chunks of whole bins,
+    so memory stays bounded at any frame size (audit A6: 512 px at 1 line/s and 100 kHz is 51 M
+    ticks per frame; materialising them took GBs).  Chunks run on a thread pool (numpy releases
+    the GIL in the array arithmetic); the sums are exact integers, so the result does not depend
+    on the chunking or the worker count."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    spec = Spec.from_dict(block["spec"])
+    nb = spec.segments * spec.bins
+    per = max(1, int(chunk_ticks) // spec.spp)            # whole bins per chunk
+    sx = np.zeros(nb, np.int64); sy = np.zeros(nb, np.int64)
+
+    def work(b0):
+        b1 = min(b0 + per, nb)
+        n = np.arange(b0 * spec.spp + 1, b1 * spec.spp + 1, dtype=np.int64)
+        x, y = ticks(block, n, 0)
+        sx[b0:b1] = x.reshape(b1 - b0, spec.spp).sum(-1)
+        sy[b0:b1] = y.reshape(b1 - b0, spec.spp).sum(-1)
+
+    starts = range(0, nb, per)
+    workers = workers or min(8, os.cpu_count() or 1)
+    if workers <= 1 or len(starts) <= 1:
+        for b0 in starts:
+            work(b0)
+    else:
+        with ThreadPoolExecutor(workers) as ex:
+            list(ex.map(work, starts))
+    shp = (spec.segments, spec.bins)
+    return sx.reshape(shp), sy.reshape(shp)
+
+
+def swap_sums(sx, sy, spec, frame_swapped):
+    """The transpose (cross-hatch odd frames) of per-bin sums: the swap is an exact integer map
+    x' = xo + (y - yo), y' = yo + (x - xo) applied per tick, so it commutes with the sum."""
+    if not frame_swapped:
+        return sx, sy
+    k = spec.spp
+    return k * spec.xo + (sy - k * spec.yo), k * spec.yo + (sx - k * spec.xo)
+
+
+def reconstruct(block, frame=0, sums=None):
     """Map of one frame: for every (segment, bin), the mean commanded position over its ticks
     (exactly what the firmware averaged over, not the bin midpoint) and the first tick.
-    Returns dict of (segments, bins) arrays: x, y (position units, float64), tick0 (int64)."""
+    Returns dict of (segments, bins) arrays: x, y (position units, float64), tick0 (int64).
+    Memory-bounded (bin_sums); `sums` = a cached bin_sums(block) result (frame parity is applied
+    here, so one computation serves every frame of a recording)."""
     spec = Spec.from_dict(block["spec"])
-    n, x, y = frame_ticks(block, frame)
-    shp = (spec.segments, spec.bins, spec.spp)
-    return dict(x=x.reshape(shp).mean(-1), y=y.reshape(shp).mean(-1),
-                tick0=n.reshape(shp)[..., 0], spec=spec)
+    sx, sy = sums if sums is not None else bin_sums(block)
+    sx, sy = swap_sums(sx, sy, spec, frame_swap(block, frame))
+    tick0 = (np.arange(spec.segments * spec.bins, dtype=np.int64) * spec.spp + 1).reshape(
+        spec.segments, spec.bins)
+    return dict(x=sx / float(spec.spp), y=sy / float(spec.spp), tick0=tick0, spec=spec)
 
 
 # ------------------------------------------------------------------ custom path files
@@ -383,12 +431,16 @@ def generator_sha256():
 
 # ------------------------------------------------------------------ literal firmware port (reference)
 class FirmwareRasterRef:
-    """Line-for-line port of controlTick() step 1 and the pixel/line counters (FW 5.6).
-    Slow, and deliberately not vectorised: it is the audit reference the fast code is tested
-    against."""
+    """Line-for-line port of controlTick() step 1 and the pixel/line counters.
+    fw="5.6": the Y-bottom resync resets lineCounter on the tick that stamps the frame's last
+    line (the R19 slip).  fw="5.7": the resync waits for the line boundary (A3), so stamps are
+    the true line index.  Slow, and deliberately not vectorised: it is the audit reference the
+    fast code is tested against."""
 
-    def __init__(self, spec):
+    def __init__(self, spec, fw="5.6"):
         self.spec = spec
+        self.fw = fw
+        self.resync_pending = False
         xden, yden = raster_dens(spec)
         self.xStep, self.xRem, self.xDen = NUM // xden, NUM % xden, xden
         self.yStep, self.yRem, self.yDen = NUM // yden, NUM % yden, yden
@@ -416,7 +468,10 @@ class FirmwareRasterRef:
             self.yCount = -LIMIT + (-LIMIT - self.yCount); self.yDir = 1; yBottom = True
         y_pos = ((self.yCount * self.spec.scan_size) >> 31) + self.spec.yo
         if yBottom:
-            self.lineCounter = 0
+            if self.fw == "5.6":
+                self.lineCounter = 0
+            else:
+                self.resync_pending = True
         line, pix = self.lineCounter, self.pixelCounter
         self.sampleCounter += 1
         if self.sampleCounter >= self.spec.spp:
@@ -424,4 +479,88 @@ class FirmwareRasterRef:
             if self.pixelCounter >= self.spec.bins:
                 self.pixelCounter = 0; self.lineCounter += 1
                 if self.lineCounter >= self.spec.bins: self.lineCounter = 0
+                if self.resync_pending:
+                    self.lineCounter = 0; self.resync_pending = False
         return x_pos, y_pos, line, pix
+
+
+# ------------------------------------------------------------------ firmware commands (FW 5.7 SPTH)
+FW_PATH_IDS = {"raster": 0, "spiral_arch": 1, "spiral_fermat": 2, "loops_centre": 3, "spokes": 4, "rose": 5}
+_DIR = {"out": 0, "in": 1, "out-in": 2}
+_SPEED = {"cav": 0, "clv": 1}
+SP_MAX_TURNS = 1024                # scan_path_fw.hpp: R * phi must fit int64 (audit A17)
+
+
+def fw_params(block):
+    """SPTH p1..p4 for a block, in scan_path_fw.hpp's order (defaults = the generators')."""
+    p = block.get("params") or {}
+    name = block["id"]
+    sense = int(p.get("sense", 1))
+    if name == "spiral_arch":
+        return [int(p.get("turns", 64)), _SPEED[p.get("speed", "clv")], _DIR[p.get("direction", "out-in")], sense]
+    if name == "spiral_fermat":
+        return [int(p.get("turns", 64)), _DIR[p.get("direction", "out-in")], sense, 0]
+    if name == "loops_centre":
+        return [int(p.get("loops", 32)), int(p.get("rotate_per_loop", TURN // 7)), sense, 0]
+    if name == "spokes":
+        return [int(p.get("spokes", 256)), int(p.get("stride", 97)), sense, 0]
+    if name == "rose":
+        return [int(p.get("loops", 256)), int(p.get("precession_turns_q16", 1 << 15)), 0, 0]
+    return [0, 0, 0, 0]
+
+
+def params_from_fw(name, p):
+    """Block params from SPTH p1..p4 (the inverse of fw_params): what the firmware reports it
+    ran, turned back into the generator's parameters."""
+    p = [int(v) for v in (list(p) + [0, 0, 0, 0])[:4]]
+    rdir = {v: k for k, v in _DIR.items()}
+    rspeed = {v: k for k, v in _SPEED.items()}
+    if name == "spiral_arch":
+        return {"turns": p[0], "speed": rspeed[p[1]], "direction": rdir[p[2]], "sense": p[3]}
+    if name == "spiral_fermat":
+        return {"turns": p[0], "direction": rdir[p[1]], "sense": p[2]}
+    if name == "loops_centre":
+        return {"loops": p[0], "rotate_per_loop": p[1], "sense": p[2]}
+    if name == "spokes":
+        return {"spokes": p[0], "stride": p[1], "sense": p[2]}
+    if name == "rose":
+        return {"loops": p[0], "precession_turns_q16": p[1]}
+    return {}
+
+
+def fw_check(block):
+    """The firmware's sp_check(): 0 = runnable, else the reason code (overflow limits)."""
+    name = block["id"]
+    if name == "raster":
+        return 0
+    if name not in FW_PATH_IDS:
+        return 4
+    spec = Spec.from_dict(block["spec"])
+    N, p = spec.ticks_per_frame, fw_params(block)
+    if spec.line_repeat != 1:
+        return 6
+    if N <= 1 or N >= 1 << 31:
+        return 1
+    if name in ("spiral_arch", "spiral_fermat") and (p[0] < 1 or p[0] > SP_MAX_TURNS
+                                                     or N * p[0] >= 1 << 31):
+        return 2
+    if name in ("spiral_arch", "spiral_fermat") and (p[2] if name == "spiral_arch" else p[1]) != 2:
+        return 7                       # single direction: frames would join with a jump (D53)
+    if name == "loops_centre" and not 1 <= p[0] <= 256:
+        return 3
+    if name == "spokes" and (p[0] < 1 or p[1] < 1):
+        return 5
+    if name == "rose" and (p[0] < 1 or p[1] < 0 or N * p[1] >= 1 << 47):
+        return 2
+    return 0
+
+
+def fw_commands(block):
+    """Commands that make FW 5.7 run this block (send while halted, before RUN)."""
+    if block["id"] not in FW_PATH_IDS:
+        raise ValueError(f"{block['id']} has no firmware mode")
+    tr = block.get("transform") or {}
+    seq = 1 if (block.get("sequence") or {}).get("id") == "crosshatch" else 0
+    return [f"SPTH {FW_PATH_IDS[block['id']]} " + " ".join(str(v) for v in fw_params(block)),
+            f"SROT {int(tr.get('cos_q15', Q15))} {int(tr.get('sin_q15', 0))}",
+            f"SSEQ {seq}"]

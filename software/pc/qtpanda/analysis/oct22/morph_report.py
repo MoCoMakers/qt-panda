@@ -4,10 +4,17 @@ Row-alignment variants, folded (trace+retrace) surface estimate, drift
 by phase correlation between same-direction sweeps, and repeatability
 after registration.  Writes PNG figures + metrics JSON to OUT.
 """
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, sys, json
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, "C:/Users/enact/Projects/qt-panda/software/pc/qtpanda/replay")
-sys.path.insert(0, "C:/Users/enact/Projects/qt-panda/software/pc/qtpanda")
+sys.path.insert(0, (_REPO + "/software/pc/qtpanda/replay"))
+sys.path.insert(0, (_REPO + "/software/pc/qtpanda"))
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")

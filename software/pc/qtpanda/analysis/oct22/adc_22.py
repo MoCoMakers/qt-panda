@@ -2,11 +2,18 @@
 (a) per pixel, from the stored error: err = setpointLog - logTable[|adc|]  ->  |adc| (exact inverse; the
     pixel value is an average over the samples in that pixel, so this is a log-mean of |adc|)
 (b) raw signed ADC from the 200 Hz status record, each sample placed at its scan position."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, re, json
 HERE = os.path.dirname(os.path.abspath(__file__))
 import v2_core as V
 np = V.np
-FW = "C:/Users/enact/Projects/qt-panda/software/firmware/arduinosrc/main/logTable.hpp"
+FW = (_REPO + "/software/firmware/arduinosrc/main/logTable.hpp")
 LT = np.array([int(x) for x in re.findall(r"-?\d+", open(FW).read().split("{", 1)[1])][:32768], dtype=np.int64)
 I = 22
 fp, idx, s = V.D.sweeps[I]

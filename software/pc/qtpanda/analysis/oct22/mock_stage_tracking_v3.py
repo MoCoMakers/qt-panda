@@ -1,11 +1,19 @@
 """Offscreen mockup of an 'Enable Stage Tracking' panel in the real GUI.
 No serial port is opened (nothing is recorded or actuated); recorded Oct 22 lines are fed
 into the live raster; the panel is added at runtime only; no source file is modified."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, sys, json, io
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-os.environ["QT_QPA_FONTDIR"] = "C:/Windows/Fonts"
+if os.environ.get("WINDIR"):
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ["WINDIR"], "Fonts"))
 SHOW = os.environ.get("SHOW_FID", "0") == "1"
-QT = "C:/Users/enact/Projects/qt-panda/software/pc/qtpanda"
+QT = (_REPO + "/software/pc/qtpanda")
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(QT); sys.path.insert(0, QT + "/replay"); sys.path.insert(0, QT)
 import numpy as np

@@ -1,9 +1,16 @@
 """Build the Oct 22 report v2 (new artifact; v1 stays as the reference):
 drift registration line by line as the central thread, peaks bright everywhere, registered 3D height.
 Output: TeamUpdate/data/2026-Oct-22/report_v2/ (index.html, mound.html, figs/, REPORT-TEXT.md)."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, re, json, shutil, html
 HERE = os.path.dirname(os.path.abspath(__file__))
-DAY = "C:/Users/enact/Projects/qt-panda/TeamUpdate/data/2026-Oct-22"
+DAY = (data_paths.DATA_ROOT + "/2026-Oct-22")
 OUT = os.path.join(DAY, "report_v2"); FIGS = os.path.join(OUT, "figs")
 if os.path.isdir(FIGS): shutil.rmtree(FIGS)
 os.makedirs(FIGS)
@@ -21,7 +28,7 @@ open(os.path.join(OUT, "mound.html"), "w", encoding="utf-8").write(page3d)
 met = json.load(open(os.path.join(M2, "v2_metrics.json")))
 rim = met["rim"]
 
-road = open("C:/Users/enact/Projects/qt-panda/docs/test-plans/roadmap.html", encoding="utf-8").read()
+road = open((_REPO + "/docs/test-plans/roadmap.html"), encoding="utf-8").read()
 rmain = road.split("<main>", 1)[1].split("</main>", 1)[0]
 rmain = re.sub(r"<h1>.*?</h1>", "", rmain, count=1, flags=re.S).replace("<h2>", "<h3>").replace("</h2>", "</h3>")
 rmain = re.sub(r'<li><a href="[^"]*">([^<]*)</a></li>', r"<li>\1</li>", rmain)

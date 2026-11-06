@@ -1,6 +1,13 @@
 """Docs update 2026-10-23: learnings, priorities, OI-17 scan paths, roadmap items."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os
-TP = "C:/Users/enact/Projects/qt-panda/docs/test-plans"
+TP = (_REPO + "/docs/test-plans")
 s = ""
 
 
@@ -79,7 +86,7 @@ rep("| [phantom-offset-handoff.md](phantom-offset-handoff.md) |",
 s = s.rstrip() + "\n\nShared reports for Oct 22: v2 (current, peaks bright, drift removed line by line) https://claude.ai/artifact/LqRJEE9pjqCwkczBi2iM6p; v1 (reference, unchanged) https://claude.ai/artifact/9aZPBvpbLL48iMj1j89Rxy. Section 6 of the open-issues file holds the 2026-10-23 learnings and current priorities.\n"
 open(p, "w", encoding="utf-8").write(s)
 
-p = "C:/Users/enact/Projects/qt-panda/docs/stm-techniques-backlog.md"; s = open(p, encoding="utf-8").read()
+p = (_REPO + "/docs/stm-techniques-backlog.md"); s = open(p, encoding="utf-8").read()
 rep("| Slope / tilt feed-forward |",
     "| Orthogonal-scan drift correction | Scan the same area with the fast axis along X, then along Y; drift distorts the two differently and can be solved for (reported for STEM and scanning probe images, Ophus et al., Ultramicroscopy 2016, to verify) | Our cross-hatch sequence (OI-17) | partial (designed) |\n"
     "| Line-by-line drift registration | Place each scan line by its own time instead of one shift per frame | Report v2: up ↔ down agreement 0.42 → 0.49 | rediscovered |\n"

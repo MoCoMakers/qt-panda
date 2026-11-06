@@ -33,7 +33,8 @@ FILES = [(_HERE, n) for n in
           "daylog.py")] + \
         [(_QTPANDA, n) for n in
          ("frame_logger.py", "session_journal.py", "data_paths.py",
-          "replay_frames.py")]
+          "replay_frames.py", "reconstruct.py", "scan_paths.py",
+          "timebase.py")]
 
 REQUIREMENTS = """\
 numpy
@@ -92,12 +93,19 @@ MAIN_PY = '''\
 """Bundle entry point: ``python main.py [day]`` from this folder (or by
 full path — it chdirs itself).  With no argument it opens the bundled
 day, or the newest one if several are bundled."""
+import faulthandler
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 os.chdir(HERE)
+
+# Startup watchdog: if the window is not open within 20 s, every thread's
+# stack goes to startup_stack.txt here (a hung double-click, 2026-10-30).
+# sweep_player.main() cancels it once the window is shown.
+_stack_file = open(os.path.join(HERE, "startup_stack.txt"), "w")
+faulthandler.dump_traceback_later(20, repeat=True, file=_stack_file)
 
 import sweep_player
 

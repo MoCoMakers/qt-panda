@@ -35,4 +35,30 @@ inline void writePixel(uint8_t *buf,
     buf[idxE+3] = (uint8_t)( err        & 0xFF);
 }
 
+// FW 5.7 frame v2 extension (LFMT 2), one per ping-pong side, structure of
+// arrays: i32 sum_adc[N] | i32 sum_log[N] | u16 n_valid[N] | u16 n_clip[N] |
+// u16 n_lost[N], all big-endian.  DMAMEM (RAM2): 2 x 28 KB, kept out of DTCM.
+#define EXT_BYTES_PER_PIXEL 14
+DMAMEM uint8_t ext1[EXT_BYTES_PER_PIXEL * MAX_PIXELS_PER_LINE];
+DMAMEM uint8_t ext2[EXT_BYTES_PER_PIXEL * MAX_PIXELS_PER_LINE];
+
+inline void put32(uint8_t *p, int32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFF); p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >>  8) & 0xFF); p[3] = (uint8_t)( v        & 0xFF);
+}
+inline void put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xFF); p[1] = (uint8_t)(v & 0xFF);
+}
+
+inline void writeExt(uint8_t *ext, unsigned int pixIdx, unsigned int pixelsPerLine,
+                     int32_t sumAdc, int32_t sumLog,
+                     uint16_t nValid, uint16_t nClip, uint16_t nLost) {
+    unsigned int n = pixelsPerLine;
+    put32(ext + 4 * pixIdx,                 sumAdc);
+    put32(ext + 4 * n + 4 * pixIdx,         sumLog);
+    put16(ext + 8 * n + 2 * pixIdx,         nValid);
+    put16(ext + 10 * n + 2 * pixIdx,        nClip);
+    put16(ext + 12 * n + 2 * pixIdx,        nLost);
+}
+
 #endif // LINE_BUFFER_H

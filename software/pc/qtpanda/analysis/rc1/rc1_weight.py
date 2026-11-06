@@ -1,6 +1,13 @@
 """RC1 follow-up: repeatability of h_w = w * tip(Z) - gap(current) against the weight w of the Z term.
 w = 1 is the nominal combined height (g = 0.00063 Å/unit, kappa = 1.025/Å).  If the repeat peaks
 far from w = 1, the assumed Z gain or kappa ratio is off (only the ratio g * 2 kappa matters)."""
+# repo-relative paths (no machine-specific paths in version control, CLAUDE.md)
+import os as _os, sys as _sys
+_QT = _os.path.abspath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", ".."))
+_REPO = _os.path.abspath(_os.path.join(_QT, "..", "..", ".."))
+if _QT not in _sys.path:
+    _sys.path.insert(0, _QT)
+import data_paths  # noqa: E402
 import os, sys, json
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -42,7 +49,7 @@ if __name__ == "__main__":
         rows[w] = float(np.median(cs))
     res["Sep 24 #1802-#1812"] = rows
     print("Sep 24 #1802-#1812 repeat vs w:", {k: round(v, 3) for k, v in rows.items()})
-    sys.path.insert(0, "C:/Users/enact/AppData/Local/Temp/claude/C--Users-enact-Projects-qt-panda/817c62e4-40fb-43d6-a2a9-c40c37909d37/scratchpad")
+    sys.path.insert(0, _os.path.join(_QT, "analysis", "oct22"))
     import v2_core as V
     S = weighted_sets(V.D, V.SEQ, 160, -0.0496, skip_partial=False)
     reg = {i: (V.register(S[i][0], i, True), V.register(S[i][1], i, True)) for i in V.SEQ}

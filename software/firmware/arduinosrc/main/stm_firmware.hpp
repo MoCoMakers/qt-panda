@@ -25,6 +25,8 @@ Differences from v1 (pc/qtpanda, teensy/arduinosrc):
 #include "sigma_delta.hpp"
 #include "line_buffer.hpp"
 #include "binary_frame.hpp"
+#include "scan_path_fw.hpp"
+#include "offset_slew_fw.hpp"
 
 // ---- Pin assignments -------------------------------------------------------
 #define CS_ADC   38
@@ -73,6 +75,11 @@ const int MAX_Z_POS   = (1 << (POSITION_BITS - 1)) - 1;      // 524287
 #define INIT_KD 1.0
 
 #define MOVE_SPEED 1
+
+// ---- Bias at power-on and RSET ---------------------------------------------
+// bias_V = -3 V * (dac - 32768) / 32768, so 32331 = +40.0 mV.
+// Mirrored in stm_control.BIAS_DEFAULT_DAC (PC) — keep the two equal.
+#define BIAS_DEFAULT_DAC 32331
 
 // ============================================================================
 
@@ -135,7 +142,9 @@ public:
     bool   is_const_current = false;
     int    adc_set_value;
     volatile double adc_set_value_log, adc_real_value_log, dac_z_control_value;
-    double Kp = 0.0, Ki = 0.0, Kd = 0.0;
+    // A7 (FW 5.7): Ki starts at the ISR's boot gain (Ki_isr = 300000 = Ki * 65536), so a
+    // KPGA before any KIGA no longer rewrites Ki_isr to 0 via setIsrGains(Kp, 0).
+    double Kp = 0.0, Ki = 300000.0 / 65536.0, Kd = 0.0;
     volatile double pTerm, iTerm;
     int    MotorDirection;
 
@@ -145,7 +154,11 @@ public:
 
     // ---- Continuous-scan parameters (Phase 2+) ----------------------------
     volatile int   scanSize     = 100000;  // Scan range in LSBs (~160 nm at typical calibration)
-    volatile int   xo = 0, yo  = 0;       // Scan offsets in LSBs
+    // Scan offsets in LSBs: the X/Y piezo position of the scan centre.  xo/yo are
+    // what the ISR applies; XOFS/YOFS set xoCmd/yoCmd and, while scanning, the ISR
+    // slews xo/yo toward them (setOffset, FW 5.7 offset slew).
+    volatile int   xo = 0, yo  = 0;
+    volatile int   xoCmd = 0, yoCmd = 0;
     float          lineRate     = 1.0f;    // Lines per second
     bool           invertZ      = false;   // Set true if hardware inverts Z polarity
     int            control_dt_us = DEFAULT_CONTROL_DT_US;
@@ -230,6 +243,70 @@ public:
     unsigned int          rawReadBlock    = 0;
     uint16_t              rawSeq          = 0;
 
+    // ---- FW 5.7: time base, frame v2, scan paths, safety -------------------
+    // A1: every timer interrupt counts (also while blockISRControl hands the
+    // ADC to a legacy path), so tick spacing is exactly control_dt_us.
+    volatile uint32_t tickCount = 0;
+    uint16_t          bootId    = 0;        // per-boot random ID (setup)
+    // A2: LFMT 1 = 'L' frames (default, unchanged), 2 = 'V' frames.
+    volatile uint8_t  lineFormat = 1;
+    volatile int      vthrLo = 64, vthrHi = 32000;  // |adc - offset| bands (VTHR)
+    volatile int      adcOffset = 0;                // VOFS: removed before the bands / sums
+    volatile int32_t  accAdc = 0, accLog = 0;       // per-pixel v2 sums
+    volatile uint16_t accValid = 0, accClip = 0, accLost = 0;
+    volatile uint16_t lineSeq = 0;                  // completed lines since RUN
+    volatile uint32_t lineTick0 = 0;                // tick of the current line's first sample
+    volatile uint32_t frameIndex = 0;               // completed frames since RUN
+    volatile bool     yResyncPending = false;       // A3: resync at the next line boundary
+    // header snapshot per ping-pong side: [0] = data1/ext1, [1] = data2/ext2
+    volatile uint32_t bufTick[2]  = {0, 0};
+    volatile uint16_t bufSeq[2]   = {0, 0};
+    volatile uint16_t bufFrame[2] = {0, 0};
+    volatile uint8_t  bufFlags[2] = {0, 0};
+    volatile uint32_t tornLines = 0;                // A4: a line overwritten while being sent
+    // A6: speed-limited ramp to the scan start at RUN.  HALT stops X/Y in place (D62).
+    volatile bool     rampEnabled = true;           // RAMP 0 = FW 5.6 behaviour
+    volatile bool     rampActive = false, rampThenScan = false;
+    volatile int32_t  rampTx = 0, rampTy = 0, rampV = 1;
+    // Offset slew (F5, 2026-10-25): an XOFS/YOFS change while scanning moves the
+    // tip there at slewV (= rampSpeed(), units per tick per axis) instead of in one
+    // tick.  Lines with a slew tick carry header flag 0x08.
+    volatile int32_t  slewV = 1;
+    volatile bool     lineSlew = false;
+    // A10: scan path (SPTH/SROT/SSEQ); id 0 = raster = FW 5.6 code path.
+    ScanPathCfg       path;
+    volatile int64_t  pathTick = 0;
+    // Geometry the path was last prepared for (audit A3): a running non-raster scan
+    // keeps going when a command resends the same values, and stops in place otherwise.
+    unsigned int      prepSpp = 0, prepPpl = 0, prepLrpt = 0;
+    int               prepSize = 0;
+    // A8: samples/pixel rounding (SPPR 0 = truncate as FW 5.6, 1 = nearest).
+    uint8_t           sppRound = 0;
+    // A5 + PROT 2: refused commands are counted (DIAG); replies only in PROT 2.
+    uint8_t           protMode = 1;
+    volatile uint32_t refusedCmds = 0;
+    char              lastRefused[5] = "----";
+    bool              cmdErr = false;
+    char              cmdErrMsg[48] = "";
+    // A11: ISR cost in CPU cycles (600 MHz: 600 cycles = 1 us).
+    volatile uint32_t isrMaxCycles = 0;
+
+    // Command being dispatched (refusals raised deep inside, e.g. preparePath() from an
+    // LRAT, are tagged with it, audit A17) and the config report switch (CFGR, D65).
+    char              curCmd[5] = "    ";
+    bool              cfgReport = false;
+    int               setpointRaw = 0;
+
+    void refuse(const char *cmd, const char *why) {
+        refusedCmds++;
+        for (int i = 0; i < 4; i++) lastRefused[i] = cmd[i] ? cmd[i] : ' ';
+        lastRefused[4] = 0;
+        cmdErr = true;
+        snprintf(cmdErrMsg, sizeof(cmdErrMsg), "%s %.4s", why, cmd);
+    }
+
+    bool xyBusy() const { return scanningEnabled || rampActive; }
+
     // ---- IntervalTimer ----------------------------------------------------
     IntervalTimer controlTimer;
 
@@ -257,12 +334,70 @@ public:
     volatile uint32_t isrOverruns   = 0;
     volatile uint32_t isrMaxMicros  = 0;
 
+    // A6: one ramp step (speed-limited, both axes at once).  When the start
+    // ramp arrives (this tick writes exactly the target), scanning begins on the
+    // next tick from the reset counters, exactly as an FW 5.6 RUN would.
+    inline void rampStep() {
+        int32_t v = rampV;
+        int32_t ddx = rampTx - x_pos, ddy = rampTy - y_pos;
+        if (ddx > v) ddx = v; else if (ddx < -v) ddx = -v;
+        if (ddy > v) ddy = v; else if (ddy < -v) ddy = -v;
+        x_pos += ddx;
+        y_pos += ddy;
+        if (x_pos == rampTx && y_pos == rampTy) {
+            rampActive = false;
+            if (rampThenScan) {
+                rampThenScan = false;
+                sigmaX = 0;
+                sigmaY = 0;
+                scanningEnabled = true;
+            }
+        }
+    }
+
     void controlTick() {
+        tickCount++;                                 // A1: before the block check
         if (blockISRControl) return;
         uint32_t _isr_t0 = micros();
+        uint32_t _cyc0   = ARM_DWT_CYCCNT;
+        uint32_t frameOfTick = frameIndex;           // frame this tick belongs to
+
+        // A6: the ramp's arrival tick writes exactly its target (the scan start) to the
+        // DACs; scanning (step 1 and the samples) begins on the NEXT tick.  The ADC read and
+        // Z feedback run on every tick regardless (fw_ref audit 2026-10-25: a same-tick start
+        // added a scan step to the last ramp step).
+        bool rampArrived = false;
+        if (rampActive) {
+            rampStep();
+            rampArrived = !rampActive;
+        }
+        const bool scanThisTick = scanningEnabled && !rampArrived;
+
+        // 0. Offset slew: move the applied offset toward the commanded one by at
+        // most slewV per axis.  Every position below is linear in the offset, so
+        // the tip moves by the scan step plus at most slewV this tick.
+        if (scanThisTick && (xo != xoCmd || yo != yoCmd)) {
+            xo = os_step(xo, xoCmd, slewV);
+            yo = os_step(yo, yoCmd, slewV);
+            lineSlew = true;
+        }
 
         // 1. Increment scan counters -----------------------------------------
-        if (scanningEnabled) {
+        if (scanThisTick && path.id != SP_RASTER) {
+            // A10: non-raster path, closed form per tick (scan_path_fw.hpp).
+            path.xo = xo; path.yo = yo;
+            int64_t px, py;
+            pathTick++;
+            sp_path(path, pathTick, px, py);
+            sp_transform(path, px, py, frameOfTick);
+            x_pos = (int)px;
+            y_pos = (int)py;
+            if (pathTick >= path.N) {                // frame boundary
+                pathTick = 0;
+                frameIndex++;
+                yResyncPending = true;
+            }
+        } else if (scanThisTick) {
             // X: exact rational advance, then reflect at the limits.
             int32_t sx = xStep;
             xAcc += xRem;
@@ -295,21 +430,34 @@ public:
             }
             y_pos = (int)(((int64_t)yCount * (int64_t)scanSize) >> 31) + yo;
 
-            if (yBottom) {                         // resync guard
-                lineCounter = 0;
-                linePassCounter = 0;
+            // A3 (R19): FW 5.6 reset lineCounter here, on the same tick that
+            // stamps the frame's last line, so every later line was stamped one
+            // too high.  The resync now waits for the line boundary (step 6).
+            if (yBottom) {
+                frameIndex++;
+                yResyncPending = true;
+            }
+            // A10: rotation / crosshatch transpose of the raster (off by default).
+            if (sp_transform_active(path, frameOfTick)) {
+                path.xo = xo; path.yo = yo;
+                int64_t px = x_pos, py = y_pos;
+                sp_transform(path, px, py, frameOfTick);
+                x_pos = (int)px;
+                y_pos = (int)py;
             }
         }
 
         // 2. Read ADC ---------------------------------------------------------
         int adc_val = ltc2326.read();
         stm_status.adc = adc_val;
+        const int adc_raw = adc_val;
 
         // ADC saturation compensation (LTC2326-16 outputs 0 when clipping).
         // Only meaningful when PI is engaged — without PI, an ADC=0 reading
         // is just "no tunneling current" (tip not engaged).  Apply only when
         // we're actively tracking the surface.
-        if (pidEnabled && adc_val == 0 && z_pos != -MAX_Z_POS) adc_val = 32767;
+        const bool clipTick = (pidEnabled && adc_val == 0 && z_pos != -MAX_Z_POS);
+        if (clipTick) adc_val = 32767;
 
         // Control law (declarative): err = setpoint - measured, so
         //   too little current (tip too far)  -> err > 0 -> z_pos rises -> EXTEND
@@ -348,8 +496,8 @@ public:
             stm_status.dac_z = (uint16_t)(zout + 32768);
         }
 
-        // X/Y: only during continuous scan
-        if (scanningEnabled) {
+        // X/Y: during continuous scan and the RUN/HALT ramps (A6), arrival tick included
+        if (scanningEnabled || rampActive || rampArrived) {
             int xout = sigmaDelta(x_pos, &sigmaX, SIGMA_SHIFT);
             if (xout >  MAX_DAC_OUT) xout =  MAX_DAC_OUT;
             if (xout < MIN_DAC_OUT)  xout =  MIN_DAC_OUT;
@@ -364,9 +512,20 @@ public:
         }
 
         // 6. Accumulate pixel data -------------------------------------------
-        if (scanningEnabled) {
+        if (scanThisTick) {
+            if (sampleCounter == 0 && pixelCounter == 0 && linePassCounter == 0)
+                lineTick0 = tickCount;              // A2: tick at the line's first bin
             zAvg += z_pos;
             eAvg += err;
+            if (lineFormat == 2) {                  // A2: signed current + tick classes
+                int a  = adc_raw - adcOffset;
+                int aa = a < 0 ? -a : a;
+                if (aa > 32767) aa = 32767;
+                accAdc += a;
+                if (clipTick || aa >= vthrHi) accClip++;
+                else if (aa < vthrLo)         accLost++;
+                else { accValid++; accLog += logTable[aa]; }
+            }
             sampleCounter++;
 
             if (sampleCounter >= samplesPerPixel) {
@@ -395,12 +554,17 @@ public:
                 if (finalPass) {
                     uint8_t *buf = fillData1 ? data1 : data2;
                     writePixel(buf, pixelCounter, pixelsPerLine, zMean, eMean);
+                    if (lineFormat == 2)            // v2 sums cover the final pass
+                        writeExt(fillData1 ? ext1 : ext2, pixelCounter, pixelsPerLine,
+                                 accAdc, accLog, accValid, accClip, accLost);
                 }
 
                 pixelCounter++;
                 sampleCounter = 0;
                 zAvg = 0;
                 eAvg = 0;
+                accAdc = 0; accLog = 0;
+                accValid = 0; accClip = 0; accLost = 0;
 
                 if (pixelCounter >= pixelsPerLine) {
                     pixelCounter = 0;
@@ -412,6 +576,16 @@ public:
                         uint8_t *buf = fillData1 ? data1 : data2;
                         buf[0] = (uint8_t)((lineCounter >> 8) & 0xFF);
                         buf[1] = (uint8_t)( lineCounter        & 0xFF);
+                        int side = fillData1 ? 0 : 1;          // v2 header snapshot
+                        bufTick[side]  = lineTick0;
+                        bufSeq[side]   = lineSeq++;
+                        bufFrame[side] = (uint16_t)frameOfTick;
+                        bufFlags[side] = (uint8_t)(
+                            ((path.seq == 1 && (frameOfTick & 1)) ? 0x01 : 0)   // transposed
+                          | (lineRepeat > 1                       ? 0x02 : 0)   // v2 sums: final pass
+                          | (!(path.cosQ == 32768 && path.sinQ == 0) ? 0x04 : 0)    // rotated
+                          | (lineSlew                             ? 0x08 : 0)); // offset slewed
+                        lineSlew = false;
 
                         if (sendData) droppedLineFrames++;  // loop() lagged;
                                                             // prior frame lost
@@ -420,6 +594,11 @@ public:
                         sendData        = true;
                         lineCounter++;
                         if (lineCounter >= pixelsPerLine) lineCounter = 0;
+                    }
+                    if (yResyncPending) {       // A3: resync on the line boundary
+                        lineCounter     = 0;
+                        linePassCounter = 0;
+                        yResyncPending  = false;
                     }
                 }
             }
@@ -464,6 +643,8 @@ public:
         uint32_t _isr_el = micros() - _isr_t0;
         if (_isr_el > isrMaxMicros) isrMaxMicros = _isr_el;
         if (_isr_el > (uint32_t)control_dt_us) isrOverruns++;
+        uint32_t _cyc = ARM_DWT_CYCCNT - _cyc0;      // A11
+        if (_cyc > isrMaxCycles) isrMaxCycles = _cyc;
     }
 
     // =========================================================================
@@ -497,13 +678,17 @@ public:
         // a new value through SETP/LRAT.
         float divisor = lineRate * (float)control_dt_us * (float)pixelsPerLine;
         if (divisor < 1.0f) divisor = 1.0f;
-        unsigned int new_spp = (unsigned int)(1000000.0f / divisor);
+        unsigned int new_spp = sppRound ? (unsigned int)(1000000.0f / divisor + 0.5f)
+                                        : (unsigned int)(1000000.0f / divisor);
         if (sppOverride > 0) new_spp = sppOverride;
         if (new_spp < 1) new_spp = 1;
         // Clamp samplesPerPixel so zAvg (int32) cannot overflow:
         //   max |zAvg| = samplesPerPixel * MAX_Z_POS (~524287)
         //   int32 limit is 2^31 - 1, so cap at ~4000.
         if (new_spp > 4000) new_spp = 4000;
+        // Audit A17: xStep = 2^32 / denom must fit int32, so denom >= 3 (only spp 1 at
+        // 2 px/line falls below; it runs at spp 2, which the CFG report shows).
+        if (new_spp * (unsigned int)pixelsPerLine < 3) new_spp = 2;
         unsigned int denom = new_spp * (unsigned int)pixelsPerLine;
         if (denom == 0) denom = 1;
         // Exact rational steps (FW 5.6).  The X triangle must advance
@@ -530,11 +715,84 @@ public:
         // Legacy mirrors so status/debug readers still see a step size.
         dx = xStep;
         dy = yStep;
+        slewV = rampSpeed();
         interrupts();
+        preparePath();
+    }
+
+    // Ticks per frame for the current geometry (scan_paths.Spec.ticks_per_frame).
+    int64_t ticksPerFrame() const {
+        return (int64_t)samplesPerPixel * (int64_t)pixelsPerLine
+             * (int64_t)pixelsPerLine * (int64_t)lineRepeat;
+    }
+
+    // A10: (re)derive the path for the current geometry.  An invalid
+    // combination stops a running non-raster scan rather than overflow.
+    void preparePath() {
+        if (path.id == SP_RASTER) return;
+        if (scanningEnabled || rampThenScan) {
+            // Audit A3/A4: restarting a running path at tick 0 jumps X/Y to the path start
+            // in one tick and misplaces every later line.  Same geometry (an Apply resending
+            // its values): nothing to do.  Changed geometry: stop in place (D62) and refuse;
+            // the PC restarts with HALT -> apply -> RUN (ramped).
+            if (samplesPerPixel == prepSpp && pixelsPerLine == prepPpl
+                    && lineRepeat == prepLrpt && scanSize == prepSize) return;
+            noInterrupts();
+            scanningEnabled        = false;
+            rampThenScan           = false;
+            rampActive             = false;
+            stm_status.is_scanning = false;
+            interrupts();
+            refuse(curCmd, "ERR path-running");
+            return;
+        }
+        int64_t N = ticksPerFrame();
+        static ScanPathCfg next;
+        next = path;
+        sp_prepare(next, N, scanSize, xo, yo);
+        noInterrupts();
+        path = next;
+        pathTick = 0;
+        bool bad = (lineRepeat != 1) || sp_check(path, N) != 0;
+        prepSpp  = samplesPerPixel;
+        prepPpl  = pixelsPerLine;
+        prepLrpt = lineRepeat;
+        prepSize = scanSize;
+        interrupts();
+        if (bad) refuse(curCmd, "ERR path-geometry");
+    }
+
+    // Path position at tick 0 of frame 0 (the ramp target at RUN).
+    void scanStartPos(int32_t &sx, int32_t &sy) {
+        int64_t x, y;
+        if (path.id == SP_RASTER) {
+            x = (((int64_t)(-SCAN_COUNTER_LIMIT) * (int64_t)scanSize) >> 31) + xo;
+            y = (((int64_t)(-SCAN_COUNTER_LIMIT) * (int64_t)scanSize) >> 31) + yo;
+        } else {
+            sp_path(path, 0, x, y);
+        }
+        ScanPathCfg &c = path;
+        c.xo = xo; c.yo = yo;
+        sp_transform(c, x, y, 0);
+        sx = (int32_t)x; sy = (int32_t)y;
+    }
+
+    // Ramp speed: the scan's own X speed (position units per tick), never faster.
+    int32_t rampSpeed() const {
+        int64_t v = (((int64_t)xStep * (int64_t)scanSize) >> 31) + 1;
+        if (v < 1) v = 1;
+        if (v > 65536) v = 65536;
+        return (int32_t)v;
     }
 
     void resetScanCounters() {
         noInterrupts();
+        pathTick       = 0;
+        frameIndex     = 0;
+        lineSeq        = 0;
+        yResyncPending = false;
+        accAdc = 0; accLog = 0;
+        accValid = 0; accClip = 0; accLost = 0;
         xCount       = -SCAN_COUNTER_LIMIT;
         yCount       = -SCAN_COUNTER_LIMIT;
         dx            = 0;
@@ -559,20 +817,76 @@ public:
         updateStepSizes();
     }
 
-    void start_continuous_scan() {
-        resetScanCounters();
+    // XOFS/YOFS (FW 5.7 offset slew, F5): the rule is os_set in offset_slew_fw.hpp
+    // (scanning -> the ISR slews; start ramp -> target moves; idle / RAMP 0 -> at once).
+    void setOffset(int axis, int v) {
         noInterrupts();
-        scanningEnabled         = true;
-        stm_status.is_scanning  = true;
+        OffsetState s = {xo, yo, xoCmd, yoCmd, rampTx, rampTy};
+        s = os_set(s, axis, v, scanningEnabled, rampEnabled, rampActive, rampThenScan);
+        xo = s.xo; yo = s.yo; xoCmd = s.xoCmd; yoCmd = s.yoCmd;
+        rampTx = s.rampTx; rampTy = s.rampTy;
         interrupts();
+    }
+
+    bool start_continuous_scan() {
+        noInterrupts();
+        // Audit A2: RUN while scanning (or ramping) first stops in place, like HALT;
+        // resetting the counters under a live scan jumped X/Y to the start in one tick.
+        // The ramp below then starts from where X/Y are now.
+        scanningEnabled = false;
+        rampThenScan    = false;
+        rampActive      = false;
+        stm_status.is_scanning = false;
+        xo = xoCmd;                          // a slew cut short by HALT/RTRC/RUN ends here
+        yo = yoCmd;
+        lineSlew = false;
+        interrupts();
+        resetScanCounters();                 // also prepares the path (updateStepSizes)
+        if (path.id != SP_RASTER &&
+            (lineRepeat != 1 || sp_check(path, ticksPerFrame()) != 0)) {
+            refuse("RUN ", "ERR path-geometry");
+            return false;
+        }
+        if (!rampEnabled) {                  // FW 5.6: jump straight to the scan
+            noInterrupts();
+            rampActive              = false;
+            scanningEnabled         = true;
+            stm_status.is_scanning  = true;
+            interrupts();
+            return true;
+        }
+        // A6 (CR1): ramp from where X/Y are now to the first scan position at
+        // the scan's own speed, then start from the reset counters.  FW 5.6
+        // jumped there in one tick (a full-range step into a 158.7 Hz stage).
+        int32_t sx, sy;
+        scanStartPos(sx, sy);
+        noInterrupts();
+        x_pos        = ((int32_t)stm_status.dac_x - 32768) << SIGMA_SHIFT;
+        y_pos        = ((int32_t)stm_status.dac_y - 32768) << SIGMA_SHIFT;
+        sigmaX       = 0;
+        sigmaY       = 0;
+        rampTx       = sx;
+        rampTy       = sy;
+        rampV        = rampSpeed();
+        rampThenScan = true;
+        rampActive   = true;
+        stm_status.is_scanning = true;       // running (ramp phase)
+        interrupts();
+        return true;
     }
 
     void stop_continuous_scan() {
         noInterrupts();
         scanningEnabled         = false;
         stm_status.is_scanning  = false;
-        // Park X/Y at their offsets so the tip stops moving mid-line.
-        // (Z is left under PI control if pidEnabled.)
+        rampThenScan            = false;
+        rampActive              = false;   // a start ramp in progress stops too
+        xo                      = xoCmd;   // a slew in progress ends at the command
+        yo                      = yoCmd;   // (used by the next RUN; X/Y do not move)
+        // D62: X/Y stay exactly where they are, as in FW 5.2-5.6.  A HALT can follow
+        // a crash or the clip guard (HALT then RTRC): any sideways move before the
+        // retract would drag the tip across the surface.  The next RUN ramps from
+        // here.  (Z stays under PI if pidEnabled.)
         interrupts();
     }
 
@@ -605,6 +919,10 @@ public:
         noInterrupts();
         pidEnabled                  = false;
         scanningEnabled             = false;
+        rampActive                  = false;   // X/Y stay put
+        rampThenScan                = false;
+        xo                          = xoCmd;   // idle: applied = commanded
+        yo                          = yoCmd;
         stm_status.is_const_current = false;
         stm_status.is_scanning      = false;
         interrupts();
@@ -623,6 +941,9 @@ public:
     }
 
     void setSetpoint(int sp) {
+        if (sp > 32768) sp = 32768;          // logTable has 32769 entries
+        if (sp < -32768) sp = -32768;
+        setpointRaw = sp;
         noInterrupts();
         setpointLog = logTable[abs(sp)];
         interrupts();
@@ -643,12 +964,82 @@ public:
     void emitPendingLine() {
         if (!sendData) return;
 
-        // The just-filled buffer is the one that was NOT switched to:
-        // After fillData1 flips, the freshly-filled buffer is the OLD side.
-        uint8_t *buf = fillData1 ? data2 : data1;
-        emitBinaryFrame(buf, pendingLineNumber, pixelsPerLine);
-
+        // A4 (CR3): claim the line BEFORE sending.  FW 5.6 cleared sendData
+        // after the write, so a line completed during a slow USB write was
+        // silently lost.  The just-filled buffer is the side NOT being filled.
+        noInterrupts();
+        int      side  = fillData1 ? 1 : 0;      // 0 = data1, 1 = data2
+        uint16_t line  = pendingLineNumber;
+        uint16_t ppl   = (uint16_t)pixelsPerLine;
+        uint16_t seq0  = lineSeq;
+        uint32_t tick  = bufTick[side];
+        uint16_t seq   = bufSeq[side];
+        uint16_t frame = bufFrame[side];
+        uint8_t  flags = bufFlags[side];
+        uint8_t  fmt   = lineFormat;
         sendData = false;
+        interrupts();
+
+        const uint8_t *buf = side == 0 ? data1 : data2;
+        uint16_t crc = 0;
+        if (fmt == 2) {
+            crc = emitLineFrameV2Body(buf, side == 0 ? ext1 : ext2, line, ppl, tick, bootId,
+                                      seq, frame, path.id, flags);
+        } else {
+            emitBinaryFrame(buf, line, ppl);
+        }
+        // A line completed while we were writing: the ISR has begun refilling
+        // this buffer, so its tail may be from the next line (torn).
+        bool torn = (lineSeq != seq0);
+        if (torn) tornLines++;
+        if (fmt == 2) {
+            uint8_t st = torn ? 0x01 : 0x00;               // trailer status
+            crc = crc16_update(crc, &st, 1);
+            uint8_t t[4] = {st, (uint8_t)(crc >> 8), (uint8_t)(crc & 0xFF), 0x0A};
+            Serial.write(t, sizeof(t));
+        }
+    }
+
+    // =========================================================================
+    // FW 5.7 — PDMP: commanded positions of the first n ticks of a frame,
+    // computed off-line with the same code the ISR runs (raster: a local copy
+    // of the step-1 counters).  For the PC to check against scan_paths.
+    // =========================================================================
+    void pathDump(long n, long frame) {
+        if (n < 1) n = 1;
+        if (n > 200000) n = 200000;
+        static ScanPathCfg c;
+        c = path;
+        sp_prepare(c, ticksPerFrame(), scanSize, xo, yo);
+        int64_t xc = -SCAN_COUNTER_LIMIT, yc = -SCAN_COUNTER_LIMIT;
+        int xd = 1, yd = 1;
+        int64_t xa = 0, ya = 0;
+        int32_t xs = xStep, ys = yStep;
+        int64_t xr = xRem, yr = yRem, xD = xDen, yD = yDen;
+        Serial.print("PDMP BEGIN id="); Serial.print(c.id);
+        Serial.print(" N=");            Serial.print((double)c.N, 0);
+        Serial.print(" frame=");        Serial.println(frame);
+        for (long k = 1; k <= n; k++) {
+            int64_t x, y;
+            if (c.id == SP_RASTER) {
+                int64_t sx = xs; xa += xr; if (xa >= xD) { xa -= xD; sx++; }
+                xc += xd * sx;
+                if (xc >= SCAN_COUNTER_LIMIT) { xc = SCAN_COUNTER_LIMIT - (xc - SCAN_COUNTER_LIMIT); xd = -1; }
+                else if (xc <= -SCAN_COUNTER_LIMIT) { xc = -SCAN_COUNTER_LIMIT + (-SCAN_COUNTER_LIMIT - xc); xd = 1; }
+                int64_t sy = ys; ya += yr; if (ya >= yD) { ya -= yD; sy++; }
+                yc += yd * sy;
+                if (yc >= SCAN_COUNTER_LIMIT) { yc = SCAN_COUNTER_LIMIT - (yc - SCAN_COUNTER_LIMIT); yd = -1; }
+                else if (yc <= -SCAN_COUNTER_LIMIT) { yc = -SCAN_COUNTER_LIMIT + (-SCAN_COUNTER_LIMIT - yc); yd = 1; }
+                x = ((xc * (int64_t)scanSize) >> 31) + xo;
+                y = ((yc * (int64_t)scanSize) >> 31) + yo;
+            } else {
+                sp_path(c, k, x, y);
+            }
+            sp_transform(c, x, y, (uint32_t)frame);
+            Serial.print("PDMP "); Serial.print(k); Serial.print(' ');
+            Serial.print((long)x); Serial.print(' '); Serial.println((long)y);
+        }
+        Serial.print("PDMP END "); Serial.println(n);
     }
 
     // =========================================================================
@@ -833,17 +1224,30 @@ public:
 
         // Boot to NEUTRAL defaults instead of the DAC rails (operator
         // 2026-07-15): 0 counts = an arbitrary rail (+3 V bias / -5 V X,Y).
-        // Bias 0 V and centered X/Y are the safe no-drive starting state.
+        // Bias +40 mV (operator 2026-10-30): a 0 V default let an approach
+        // run with dead bias right after a flash (2026-10-29, 11,582 steps
+        // into contact); power-on and RSET both land here.  Centered X/Y.
         // Z is DELIBERATELY LEFT RETRACTED (dac_z.reset) — it is the crash
         // axis; the tip may be near the surface at boot, so never auto-
         // extend it to mid-range.
-        set_dac_bias(32768);   // 0 V bias
+        set_dac_bias(BIAS_DEFAULT_DAC);
         set_dac_x(32768);      // centered
         set_dac_y(32768);
 
         scanningEnabled = false;
         pidEnabled      = false;
         blockISRControl = false;
+        // Audit A1: a RUN ramp in progress must not survive the reset (it stepped X/Y
+        // from centre back to the old ramp position and started a scan on arrival).
+        rampActive      = false;
+        rampThenScan    = false;
+        lineSlew        = false;
+        xo = xoCmd;
+        yo = yoCmd;
+        x_pos = 0;                           // = DAC 32768, where X/Y were just set
+        y_pos = 0;
+        sigmaX = 0;
+        sigmaY = 0;
 
         ltc2326.convert();
 
@@ -862,6 +1266,8 @@ public:
         stm_status.time_millis = millis();
     }
     void set_dac_x(int value) {
+        if (value < 0) value = 0;           // audit A17: status = what the DAC got (the
+        if (value > 65535) value = 65535;   // RUN ramp starts from this readback)
         noInterrupts();
         dac_x.write(CMD_WR_UPDATE_DAC_REG, value);
         interrupts();
@@ -869,6 +1275,8 @@ public:
         stm_status.time_millis = millis();
     }
     void set_dac_y(int value) {
+        if (value < 0) value = 0;           // audit A17: status = what the DAC got (the
+        if (value > 65535) value = 65535;   // RUN ramp starts from this readback)
         noInterrupts();
         dac_y.write(CMD_WR_UPDATE_DAC_REG, value);
         interrupts();

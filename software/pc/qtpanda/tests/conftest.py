@@ -10,6 +10,25 @@ import time
 
 import pytest
 
+# Isolation: the suite never writes the operator's data or settings.  Every in-process test
+# gets a scratch data root (logs, journals, recordings) and a scratch settings ini; the
+# subprocess e2e tests set their own.  Must run before data_paths / main are imported.
+import tempfile
+_TMP_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp")   # inside the repo
+os.makedirs(_TMP_ROOT, exist_ok=True)
+tempfile.tempdir = _TMP_ROOT       # any tempfile use in a test lands inside the repo too
+_SCRATCH = tempfile.mkdtemp(prefix="session_", dir=_TMP_ROOT)
+os.environ["QTPANDA_DATA"] = os.path.join(_SCRATCH, "data")
+os.environ.setdefault("QTPANDA_SETTINGS", os.path.join(_SCRATCH, "settings.ini"))
+
+
+
+def pytest_configure(config):
+    """pytest's tmp_path folders live inside the repo too, not in the system temp folder."""
+    if not config.option.basetemp:
+        config.option.basetemp = os.path.join(_TMP_ROOT, "pytest")
+
+
 # Make the package modules importable (tests/ is a subdir of qtpanda/).
 _PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG not in sys.path:
