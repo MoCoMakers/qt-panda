@@ -93,7 +93,9 @@ def test_vers_is_the_firmware_string_the_python_emulator_mirrors(fw):
     emu = E.EmulatedSerial(timeout=0.05)
     want = _cmd(emu, "VERS").strip()
     emu.close()
-    assert _cmd(fw, "VERS").strip() == want
+    got = _cmd(fw, "VERS").strip()
+    stamp = lambda b: b.split(b" BUILD:")[0] + b" CAPS:" + b.split(b" CAPS:")[1]   # BUILD differs
+    assert stamp(got) == stamp(want) and got.startswith(b"QTPANDA-FW 5.9 BUILD:")
 
 
 def test_idle_commands_are_silent_and_prot2_answers(fw):

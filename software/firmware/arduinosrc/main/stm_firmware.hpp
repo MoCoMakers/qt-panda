@@ -153,8 +153,9 @@ public:
     volatile bool blockISRControl = false;
 
     // ---- Continuous-scan parameters (Phase 2+) ----------------------------
-    volatile int   scanSize     = 100000;  // Scan range in LSBs (~160 nm at typical calibration)
-    // Scan offsets in LSBs: the X/Y piezo position of the scan centre.  xo/yo are
+    // Scan range in position units (POSITION_BITS: DAC LSB x 16), ~160 nm at typical calibration
+    volatile int   scanSize     = 100000;
+    // Scan offsets in position units (DAC LSB x 16): the X/Y piezo position of the scan centre.  xo/yo are
     // what the ISR applies; XOFS/YOFS set xoCmd/yoCmd and, while scanning, the ISR
     // slews xo/yo toward them (setOffset, FW 5.7 offset slew).
     volatile int   xo = 0, yo  = 0;
@@ -270,9 +271,21 @@ public:
     volatile int32_t  rampTx = 0, rampTy = 0, rampV = 1;
     // Offset slew (F5, 2026-10-25): an XOFS/YOFS change while scanning moves the
     // tip there at slewV (= rampSpeed(), units per tick per axis) instead of in one
-    // tick.  Lines with a slew tick carry header flag 0x08.
+    // tick.  Lines with a slew tick carry header flag 0x08; FW 5.8: so do lines
+    // with an immediate offset jump while scanning (RAMP 0, setOffset).
     volatile int32_t  slewV = 1;
     volatile bool     lineSlew = false;
+    // FW 5.8: an X or Y DAC output was clamped to MIN/MAX_DAC_OUT on a scan tick of
+    // this line (the commanded position left the DAC range): header flag 0x10.
+    volatile bool     lineClamp = false;
+    // FW 5.9: the stepper took a step during this line (motor queue, serviceMotor):
+    // header flag 0x20.  Set from loop(), cleared by the ISR at the line end.
+    volatile bool     lineMotor = false;
+    // FW 5.9 motor queue: MTMV adds steps here and returns; loop() takes one step per
+    // step interval (serviceMotor), so status, scan lines and raw blocks keep flowing
+    // during a move.  The approach keeps its own blocking steps (speed matters there).
+    long              motorPending = 0;        // signed steps still to take (loop() only)
+    bool              motorOffWhenDone = false; // MTOF arrived mid-move: disable at the end
     // A10: scan path (SPTH/SROT/SSEQ); id 0 = raster = FW 5.6 code path.
     ScanPathCfg       path;
     volatile int64_t  pathTick = 0;
@@ -437,7 +450,7 @@ public:
                 frameIndex++;
                 yResyncPending = true;
             }
-            // A10: rotation / crosshatch transpose of the raster (off by default).
+            // A10: crosshatch transpose, then rotation (FW 5.8) of the raster (off by default).
             if (sp_transform_active(path, frameOfTick)) {
                 path.xo = xo; path.yo = yo;
                 int64_t px = x_pos, py = y_pos;
@@ -498,17 +511,19 @@ public:
 
         // X/Y: during continuous scan and the RUN/HALT ramps (A6), arrival tick included
         if (scanningEnabled || rampActive || rampArrived) {
+            bool clamped = false;                    // FW 5.8: line flag 0x10 (scan ticks)
             int xout = sigmaDelta(x_pos, &sigmaX, SIGMA_SHIFT);
-            if (xout >  MAX_DAC_OUT) xout =  MAX_DAC_OUT;
-            if (xout < MIN_DAC_OUT)  xout =  MIN_DAC_OUT;
+            if (xout >  MAX_DAC_OUT) { xout =  MAX_DAC_OUT; clamped = true; }
+            if (xout < MIN_DAC_OUT)  { xout =  MIN_DAC_OUT; clamped = true; }
             dac_x.write(CMD_WR_UPDATE_DAC_REG, (uint16_t)(xout + 32768));
             stm_status.dac_x = (uint16_t)(xout + 32768);
 
             int yout = sigmaDelta(y_pos, &sigmaY, SIGMA_SHIFT);
-            if (yout >  MAX_DAC_OUT) yout =  MAX_DAC_OUT;
-            if (yout < MIN_DAC_OUT)  yout =  MIN_DAC_OUT;
+            if (yout >  MAX_DAC_OUT) { yout =  MAX_DAC_OUT; clamped = true; }
+            if (yout < MIN_DAC_OUT)  { yout =  MIN_DAC_OUT; clamped = true; }
             dac_y.write(CMD_WR_UPDATE_DAC_REG, (uint16_t)(yout + 32768));
             stm_status.dac_y = (uint16_t)(yout + 32768);
+            if (clamped && scanThisTick) lineClamp = true;
         }
 
         // 6. Accumulate pixel data -------------------------------------------
@@ -584,8 +599,12 @@ public:
                             ((path.seq == 1 && (frameOfTick & 1)) ? 0x01 : 0)   // transposed
                           | (lineRepeat > 1                       ? 0x02 : 0)   // v2 sums: final pass
                           | (!(path.cosQ == 32768 && path.sinQ == 0) ? 0x04 : 0)    // rotated
-                          | (lineSlew                             ? 0x08 : 0)); // offset slewed
+                          | (lineSlew                             ? 0x08 : 0)   // offset slewed / jumped
+                          | (lineClamp                            ? 0x10 : 0)   // X/Y DAC clamped
+                          | (lineMotor                            ? 0x20 : 0)); // motor stepped (FW 5.9)
                         lineSlew = false;
+                        lineClamp = false;
+                        lineMotor = false;
 
                         if (sendData) droppedLineFrames++;  // loop() lagged;
                                                             // prior frame lost
@@ -819,10 +838,13 @@ public:
 
     // XOFS/YOFS (FW 5.7 offset slew, F5): the rule is os_set in offset_slew_fw.hpp
     // (scanning -> the ISR slews; start ramp -> target moves; idle / RAMP 0 -> at once).
+    // FW 5.8: an immediate jump of the applied offset while scanning (RAMP 0) flags the
+    // line in progress 0x08, like a slew tick.
     void setOffset(int axis, int v) {
         noInterrupts();
         OffsetState s = {xo, yo, xoCmd, yoCmd, rampTx, rampTy};
         s = os_set(s, axis, v, scanningEnabled, rampEnabled, rampActive, rampThenScan);
+        if (scanningEnabled && (s.xo != xo || s.yo != yo)) lineSlew = true;
         xo = s.xo; yo = s.yo; xoCmd = s.xoCmd; yoCmd = s.yoCmd;
         rampTx = s.rampTx; rampTy = s.rampTy;
         interrupts();
@@ -840,6 +862,8 @@ public:
         xo = xoCmd;                          // a slew cut short by HALT/RTRC/RUN ends here
         yo = yoCmd;
         lineSlew = false;
+        lineClamp = false;
+        lineMotor = false;
         interrupts();
         resetScanCounters();                 // also prepares the path (updateStepSizes)
         if (path.id != SP_RASTER &&
@@ -1204,7 +1228,35 @@ public:
         //stepper_motor.disable();
     }
 
-    void motoroff() { stepper_motor.disable(); }
+    // FW 5.9: MTMV.  Queue the steps and return at once; serviceMotor() takes them.
+    // Further MTMV while moving add to the queue (the net move is the same as the old
+    // one-after-another execution).
+    void queue_motor(int steps) { motorPending += (long)steps * MotorDirection; }
+
+    bool motorBusy() const { return motorPending != 0; }
+
+    // Called from loop(): at most one step per call, and only when the step interval
+    // has passed, so it never waits.
+    void serviceMotor() {
+        if (motorPending == 0) return;
+        int dir = motorPending > 0 ? 1 : -1;
+        if (!stepper_motor.stepIfDue(dir)) return;
+        motorPending -= dir;
+        stm_status.steps       = stepper_motor.get_total_steps();
+        stm_status.time_millis = millis();
+        if (scanningEnabled) lineMotor = true;
+        if (motorPending == 0 && motorOffWhenDone) {
+            motorOffWhenDone = false;
+            stepper_motor.disable();
+        }
+    }
+
+    // MTOF during a queued move takes effect when the move ends (cutting the coils
+    // mid-move would lose the remaining steps).
+    void motoroff() {
+        if (motorPending != 0) motorOffWhenDone = true;
+        else stepper_motor.disable();
+    }
 
     // =========================================================================
     // Reset
@@ -1216,6 +1268,8 @@ public:
 
         stepper_motor.setSpeed(2);
         stepper_motor.reset();
+        motorPending = 0;                    // FW 5.9: a reset drops any queued steps
+        motorOffWhenDone = false;
         dac_x.reset();
         dac_y.reset();
         dac_z.reset();
@@ -1242,6 +1296,8 @@ public:
         rampActive      = false;
         rampThenScan    = false;
         lineSlew        = false;
+        lineClamp       = false;
+        lineMotor       = false;
         xo = xoCmd;
         yo = yoCmd;
         x_pos = 0;                           // = DAC 32768, where X/Y were just set
@@ -1322,7 +1378,8 @@ public:
     Approach_Config approach_config = Approach_Config();
 
     void start_approach(int target_adc, int max_motor_steps, int step_interval) {
-        approach_config.max_steps    = stepper_motor.get_total_steps() + max_motor_steps;
+        // FW 5.9: steps still queued (MTMV) are taken before the approach starts (loop()).
+        approach_config.max_steps    = stepper_motor.get_total_steps() + (int)motorPending + max_motor_steps;
         approach_config.step_interval = step_interval;
         approach_config.target_dac   = target_adc;
         stm_status.is_approaching    = true;

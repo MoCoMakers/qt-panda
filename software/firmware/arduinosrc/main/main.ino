@@ -49,6 +49,25 @@ float argFloat() {
     return (float)v;
 }
 
+// FW 5.8: the compile time as one token, yyyy-mm-dd_hh:mm:ss, from __DATE__
+// ("Mmm dd yyyy", day space-padded) and __TIME__ ("hh:mm:ss"), so VERS names the
+// flashed build without spaces.  It sits before " CAPS:" in the reply: the PC
+// splits on "CAPS:" and then ",", so the capability names stay clean.
+static const char *fwBuildStamp() {
+    static char s[32] = "";
+    if (s[0]) return s;
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char *d = __DATE__;
+    int m = 0;
+    for (int i = 0; i < 12; i++)
+        if (d[0] == months[3 * i] && d[1] == months[3 * i + 1] && d[2] == months[3 * i + 2]) {
+            m = i + 1;
+            break;
+        }
+    snprintf(s, sizeof(s), "%.4s-%02d-%c%c_%.8s", d + 7, m, d[4] == ' ' ? '0' : d[4], d[5], __TIME__);
+    return s;
+}
+
 // ============================================================================
 // Serial command dispatcher
 // ============================================================================
@@ -142,7 +161,7 @@ void serialCommandBody(String command, STM &stm)
     // ---- Stepper motor -------------------------------------------------------
     else if (command == "MTMV") {
         int value = argInt();
-        stm.move_motor(value);
+        stm.queue_motor(value);              // FW 5.9: non-blocking (loop() steps it)
     }
     else if (command == "MTOF") {
         stm.motoroff();
@@ -417,9 +436,13 @@ void serialCommandBody(String command, STM &stm)
         stm.updateStepSizes();
     }
     // ---- Version / capability probe --------------------------------------------
+    // FW 5.8: XORD = cross-hatch odd frames are transposed BEFORE the rotation
+    // (scan_path_fw.hpp sp_transform; recordings say sequence version 2).
     else if (command == "VERS") {
-        Serial.println("QTPANDA-FW 5.7 CAPS:RUN,STRM,RAWD,SPPX,LRPT,DIAG,GABT,"
-                       "TICK,LFMT2,SPTH,PROT2,PDMP,RAMP,RATE,BUSY,R19FIX,OSLW,CFGR");
+        Serial.print("QTPANDA-FW 5.9 BUILD:");
+        Serial.print(fwBuildStamp());
+        Serial.println(" CAPS:RUN,STRM,RAWD,SPPX,LRPT,DIAG,GABT,"
+                       "TICK,LFMT2,SPTH,PROT2,PDMP,RAMP,RATE,BUSY,R19FIX,OSLW,CFGR,XORD,MOTQ");
     }
     // ==========================================================================
     // FW 5.7 commands (pipeline v2).  Every default reproduces FW 5.6 output
@@ -604,8 +627,12 @@ void loop()
     // Drain raw ISR-tap blocks (RAWD <decim>), silent unless enabled
     stm.emitPendingRawBlocks();
 
-    // Approach runs cooperatively from loop() — uses blockISRControl internally
-    if (stm.stm_status.is_approaching) {
+    // FW 5.9: queued motor steps (MTMV), one per step interval, never waiting.
+    stm.serviceMotor();
+
+    // Approach runs cooperatively from loop() — uses blockISRControl internally.
+    // It starts only once the motor queue is empty.
+    if (stm.stm_status.is_approaching && !stm.motorBusy()) {
         stm.approach();
     }
 }

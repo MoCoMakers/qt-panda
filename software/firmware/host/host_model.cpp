@@ -32,6 +32,8 @@ void host_dac_write(int cs, uint16_t v) {
 }
 
 void host_stepper_moved(int steps) { g_steps += steps; }
+static int g_motor_en = 1;
+void host_stepper_enabled(bool on) { g_motor_en = on ? 1 : 0; }
 
 int16_t host_adc_sample() {
     double x = g_dac[7], y = g_dac[9], z = g_dac[8], bias = g_dac[10];
@@ -50,10 +52,10 @@ std::string host_state() {
     char b[400];
     snprintf(b, sizeof(b),
              "sim_us=%llu dacx=%u dacy=%u dacz=%u bias=%u adc=%d steps=%ld "
-             "maxstep_x=%u maxstep_y=%u isr_writes_x=%u isr_writes_y=%u",
+             "maxstep_x=%u maxstep_y=%u isr_writes_x=%u isr_writes_y=%u motor_en=%d",
              (unsigned long long)(host_ns / 1000), g_dac[7], g_dac[9], g_dac[8], g_dac[10],
              (int)host_adc_sample(), g_steps, g_max_step[0], g_max_step[1],
-             g_isr_writes[0], g_isr_writes[1]);
+             g_isr_writes[0], g_isr_writes[1], g_motor_en);
     return b;
 }
 

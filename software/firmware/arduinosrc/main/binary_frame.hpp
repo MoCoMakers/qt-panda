@@ -60,7 +60,11 @@ constexpr uint16_t crc16_update(uint16_t crc, const uint8_t *p, size_t n) {
 //   Bytes 13-14  : uint16 frame (frames completed since RUN, low 16 bits)
 //   Byte 15      : uint8  path_id (SPTH id; 0 = raster)
 //   Byte 16      : uint8  flags (bit0 transposed, bit1 v2 sums = final LRPT
-//                  pass only, bit2 rotated)
+//                  pass only, bit2 rotated, bit3 0x08 the offset moved during
+//                  the line: slew ticks, or FW 5.8 an immediate jump while
+//                  scanning (RAMP 0), bit4 0x10 FW 5.8: an X or Y DAC output
+//                  was clamped to the 16-bit range on a scan tick of the line,
+//                  bit5 0x20 FW 5.9: the stepper took a step during the line)
 //   Bytes 17..   : int32 z[N] | int32 err[N]           (as 'L', big-endian)
 //   ...          : int32 sum_adc[N] (signed, offset removed, all ticks)
 //                  | int32 sum_log[N] (logTable over valid ticks)

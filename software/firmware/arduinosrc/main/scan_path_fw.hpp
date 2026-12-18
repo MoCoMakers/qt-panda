@@ -2,6 +2,7 @@
 #define SCAN_PATH_FW_H
 
 // Scan paths (SPTH, FW 5.7): commanded tip position for tick n of a frame.
+// FW 5.8 (cap XORD): the cross-hatch transpose comes BEFORE the rotation (sp_transform).
 //
 // Line-for-line port of software/pc/qtpanda/scan_paths.py (the reference;
 // see docs/test-plans/scan-path-design.md).  Rules:
@@ -147,7 +148,7 @@ static inline void sp_prepare(ScanPathCfg &c, int64_t N, int64_t scanSize, int64
     c.nEdges = 3 * K + 1;
 }
 
-// Path position (before the rotation / swap transform) for tick n (1-based).
+// Path position (before the swap / rotation transform) for tick n (1-based).
 static constexpr void sp_path(const ScanPathCfg &c, int64_t n, int64_t &x, int64_t &y) {
     const int64_t N = c.N, R = c.R;
     switch (c.id) {
@@ -217,17 +218,21 @@ static constexpr void sp_path(const ScanPathCfg &c, int64_t n, int64_t &x, int64
     }
 }
 
-// Rotation about the scan centre (Q15), then the transpose for crosshatch
-// odd frames — scan_paths.transform().
+// FW 5.8 (XORD): the transpose for crosshatch odd frames FIRST, then the rotation about
+// the scan centre (Q15) — scan_paths.transform(swap_first=True), sequence version 2.
+// An odd frame is then the even frame with its fast axis turned +90 degrees at any
+// rotation, and frames join without a jump.  FW 5.7 rotated first: Swap.R(t) =
+// R(-t).Swap put the odd fast axis at 90-t (the even frame's own axis at 45 degrees)
+// and every frame boundary jumped; its recordings say sequence version 1.
 static constexpr void sp_transform(const ScanPathCfg &c, int64_t &x, int64_t &y, uint32_t frame) {
+    if (c.seq == 1 && (frame & 1)) {
+        int64_t u = x - c.xo, v = y - c.yo;
+        x = c.xo + v; y = c.yo + u;
+    }
     if (!(c.cosQ == 32768 && c.sinQ == 0)) {
         int64_t u = x - c.xo, v = y - c.yo;
         x = c.xo + ((u * c.cosQ - v * c.sinQ) >> 15);
         y = c.yo + ((u * c.sinQ + v * c.cosQ) >> 15);
-    }
-    if (c.seq == 1 && (frame & 1)) {
-        int64_t u = x - c.xo, v = y - c.yo;
-        x = c.xo + v; y = c.yo + u;
     }
 }
 

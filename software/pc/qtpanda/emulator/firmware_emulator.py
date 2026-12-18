@@ -127,11 +127,11 @@ def _build_S_frame(t_ms, adc, dac_z, bias, steps, flags) -> bytes:
                               int(bias) & 0xFFFF, int(steps), flags) + b"\n"
 
 
-def stamped_line(k, bins, fw="5.7"):
+def stamped_line(k, bins, fw="5.8"):
     """Line number the firmware stamps on the k-th line since RUN (k = 0, 1, ...).
     FW 5.6 (R19 slip): the first frame is stamped 0..bins-2 then 0, every later line
-    true + 1; FW 5.7: the true index.  Proved against scan_paths.FirmwareRasterRef."""
-    if fw == "5.7":
+    true + 1; FW 5.7 and later: the true index.  Proved against scan_paths.FirmwareRasterRef."""
+    if fw != "5.6":
         return k % bins
     if k < bins:
         return k if k < bins - 1 else 0
@@ -153,14 +153,19 @@ def _build_M_frame(idx: int, bias: int, in_phase: int, quad: int) -> bytes:
 class EmulatedSerial:
     """pyserial-compatible emulator of the STM firmware."""
 
-    def __init__(self, timeout: float = 1.0, fw: str = "5.7"):
+    def __init__(self, timeout: float = 1.0, fw: str = "5.9"):
         self.timeout = timeout
         self.is_open = True
-        self._fw = fw                  # "5.7" (default) or "5.6" (legacy wire behaviour)
+        # "5.9" (default: today's firmware; as 5.8 on the wire plus the MOTQ capability: the motor
+        # queue itself is not modelled here, MTMV is instant), "5.8", "5.7" (rotate-then-swap
+        # cross-hatch, no 0x10 flag) or "5.6" (legacy wire behaviour)
+        self._fw = fw
+        self._v57 = fw != "5.6"        # the FW 5.7 command set and scan (also in 5.8)
+        self._fw58 = fw not in ("5.6", "5.7")
 
         # --- emulated firmware state -------------------------------------
         # power-on/RSET bias: FW 5.7 boots to +40 mV (BIAS_DEFAULT_DAC, 2026-10-30); 5.6 to 0 V
-        self._bias = 32331 if fw == "5.7" else 32768
+        self._bias = 32331 if self._v57 else 32768
         self._dac_x = 32768
         self._dac_y = 32768
         self._dac_z = 32768
@@ -370,7 +375,8 @@ class EmulatedSerial:
         elif pid == 5:
             params = {"loops": p[0], "precession_turns_q16": p[1]}
         blk = _sp.make_block(names[pid], params, self._spec(),
-                             sequence="crosshatch" if self._path["seq"] else "none")
+                             sequence="crosshatch" if self._path["seq"] else "none",
+                             sequence_version=2 if self._fw58 else 1)   # FW 5.8 XORD order
         blk["transform"].update(cos_q15=self._path["cos"], sin_q15=self._path["sin"])
         return blk
 
@@ -404,7 +410,7 @@ class EmulatedSerial:
         self._err = None
         busy0, geom0 = self._xy_busy(), self._geom()
         self._dispatch_cmd(cmd, args)
-        if self._fw != "5.7":
+        if not self._v57:
             return
         if (busy0 and self._is_scanning and self._path["id"] != 0
                 and cmd not in ("RUN ", "HALT", "STOP") and self._geom() != geom0):
@@ -450,17 +456,17 @@ class EmulatedSerial:
         elif cmd == "BIAS":
             self._bias = a(0)
         elif cmd == "DACX":
-            if self._fw == "5.7" and self._xy_busy():
+            if self._v57 and self._xy_busy():
                 self._refuse(cmd, "ERR busy")
             else:
                 self._dac_x = min(max(a(0), 0), 65535)
         elif cmd == "DACY":
-            if self._fw == "5.7" and self._xy_busy():
+            if self._v57 and self._xy_busy():
                 self._refuse(cmd, "ERR busy")
             else:
                 self._dac_y = min(max(a(0), 0), 65535)
         elif cmd == "DACZ":
-            if self._fw == "5.7" and self._engaged:
+            if self._v57 and self._engaged:
                 self._refuse(cmd, "ERR busy")
             else:
                 self._dac_z = a(0)
@@ -493,7 +499,7 @@ class EmulatedSerial:
         elif cmd == "KIGA":
             self._ki = float(args) if args else 0.0
         elif cmd == "SCSZ":
-            self._scan_size = min(max(a(0), 0), 1 << 21) if self._fw == "5.7" else a(0)
+            self._scan_size = min(max(a(0), 0), 1 << 21) if self._v57 else a(0)
         elif cmd == "IPLN":
             self._pixels_per_line = max(2, a(0, 256))
         elif cmd == "LRAT":
@@ -517,7 +523,13 @@ class EmulatedSerial:
         elif cmd == "STRM":
             self._set_stream(a(0))
         elif cmd == "VERS":
-            if self._fw == "5.7":
+            if self._fw58:                         # BUILD: the firmware's compile stamp
+                v59 = self._fw != "5.8"
+                self._emit_ascii(f"QTPANDA-FW {'5.9' if v59 else '5.8'} BUILD:emulator "
+                                 "CAPS:RUN,STRM,RAWD,SPPX,LRPT,DIAG,"
+                                 "GABT,TICK,LFMT2,SPTH,PROT2,PDMP,RAMP,RATE,BUSY,R19FIX,OSLW,CFGR,"
+                                 "XORD" + (",MOTQ" if v59 else ""))
+            elif self._v57:
                 self._emit_ascii("QTPANDA-FW 5.7 CAPS:RUN,STRM,RAWD,SPPX,LRPT,DIAG,GABT,"
                                  "TICK,LFMT2,SPTH,PROT2,PDMP,RAMP,RATE,BUSY,R19FIX,OSLW,CFGR")
             else:
@@ -525,7 +537,7 @@ class EmulatedSerial:
         elif cmd == "DIAG":
             line = (f"DIAG dt_us={self._control_dt_us} isr_max_us=3 isr_overruns=0 "
                     f"dropped_lines=0")
-            if self._fw == "5.7":
+            if self._v57:
                 line += (f" torn_lines=0 isr_max_cyc=1800 tick={self._ticks()} boot={self._boot}"
                          f" refused={self._refused} last_refused={self._last_refused}"
                          f" lfmt={self._lfmt} path={self._path['id']} ramp={int(self._ramp)}")
@@ -533,7 +545,7 @@ class EmulatedSerial:
                 line += (f" xo={ref.xo if ref else self._x_ofs} yo={ref.yo if ref else self._y_ofs}"
                          f" xo_cmd={self._x_ofs} yo_cmd={self._y_ofs} prot={self._prot}")
             self._emit_ascii(line)
-        elif self._fw == "5.7" and cmd in ("LFMT", "VTHR", "VOFS", "RATE", "SPPR", "RAMP",
+        elif self._v57 and cmd in ("LFMT", "VTHR", "VOFS", "RATE", "SPPR", "RAMP",
                                            "SPTH", "SROT", "SSEQ", "PDMP", "PROT", "CFGR"):
             self._dispatch_57(cmd, ints)
         elif cmd == "ENGA":
@@ -549,11 +561,11 @@ class EmulatedSerial:
             self._stop_scan()
             self._dac_z = 0          # fully retracted, like FW retract() (F2)
         elif cmd == "RUN ":
-            if self._fw == "5.7" and self._path["id"] != 0:
+            if self._v57 and self._path["id"] != 0:
                 if _scan_paths().fw_check(self._path_block()) != 0:
                     self._refuse(cmd, "ERR path-geometry")
                     return
-            if self._fw == "5.7" and self._is_scanning:
+            if self._v57 and self._is_scanning:
                 self._stop_scan()                      # audit A2: stop in place, then ramp
             self._start_scan()
         elif cmd == "HALT":
@@ -666,7 +678,7 @@ class EmulatedSerial:
         self._scan_thread = None                       # D62: X/Y stay where the scan left them
 
     def _scan_loop(self):
-        if self._fw == "5.7":
+        if self._v57:
             return self._scan_loop_57()
         # Line numbers wrap at pixels per line like the firmware (the old
         # emulator counted to 0xFFFF); FW 5.6 mode reproduces the R19 slip.
@@ -680,7 +692,7 @@ class EmulatedSerial:
             line = stamped_line(k, n, self._fw)
             self._line_no = line
             z, err = self._synthetic_line(k % n, n)
-            if self._fw == "5.7" and self._lfmt == 2:
+            if self._v57 and self._lfmt == 2:
                 spp = self._spp()
                 adc = 1000
                 sum_log = int(round(math.log(adc + 1) * ((2 ** 19 - 1) / math.log(2 ** 15 + 1)))) * spp
@@ -708,13 +720,17 @@ class EmulatedSerial:
         sent when the clock reaches its last tick; each pixel's z is the sample surface at the
         mean tip position over the pixel's final pass.  A geometry command while running takes
         effect at the next line boundary (the firmware applies it on the next tick); XOFS/YOFS
-        go to fw_ref.set_offset there, so a change while scanning slews like the firmware (F5)."""
+        go to fw_ref.set_offset there, so a change while scanning slews like the firmware (F5).
+        FW 5.8 (the default): fw_ref also flags lines with a clamped X/Y DAC output 0x10 and an
+        offset jump under RAMP 0 0x08, and the cross-hatch transpose comes before the rotation
+        (_path_block writes sequence version 2)."""
         _sp = _scan_paths()
         import fw_ref
         key = self._geometry_key()
         ref = fw_ref.FirmwareRef57(self._spec(), self._path_block(), ramp=self._ramp,
                                    dac_x=self._dac_x0, dac_y=self._dac_y0,
-                                   tick0=self._run_tick & 0xFFFFFFFF)
+                                   tick0=self._run_tick & 0xFFFFFFFF,
+                                   fw="5.8" if self._fw58 else "5.7")
         ref.run()
         self._ref = ref                        # DIAG reads the applied (slewing) offset
         now = self._run_tick                   # unwrapped tick of ref.tickCount
@@ -736,7 +752,8 @@ class EmulatedSerial:
             h = ref.lines[seen]; seen += 1
             n = ref.spec.bins
             pos = px[-n:]; px = []
-            self._dac_x = 32768 + (x >> 4); self._dac_y = 32768 + (y >> 4)
+            self._dac_x = min(max(32768 + (x >> 4), 0), 65535)     # the DAC clamps (0x10)
+            self._dac_y = min(max(32768 + (y >> 4), 0), 65535)
             wait = (now - self._ticks()) * self._control_dt_us / 1e6
             if wait > 0 and self._scan_stop.wait(wait):
                 return
