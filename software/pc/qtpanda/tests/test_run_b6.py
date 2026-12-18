@@ -115,8 +115,11 @@ def test_player_uses_the_shared_options(qapp, tmp_path):
     assert (o.drift_dx, o.row_align, o.peaks_bright, o.updown) == (1, R.ROW_ALIGN_METHODS[0], True,
                                                                    "manual")
     img, _, s = w.data.image(w.a, "z_trace")
-    np.testing.assert_array_equal(np.nan_to_num(w._disp(img, s, "z_trace")),
-                                  np.nan_to_num(R.display(img, "z_trace", o, s["dir"])))
+    # D69: _disp takes the entry index (its orientation comes with it) and goes through the
+    # shared render, observer frame included
+    np.testing.assert_array_equal(np.nan_to_num(w._disp(img, w.a, "z_trace")),
+                                  np.nan_to_num(R.render(img, "z_trace", o, s["dir"],
+                                                         w.data.orientation(w.a))))
     w.close()
 
 
@@ -142,7 +145,7 @@ def test_player_defaults_to_the_recorded_updown_calibration(qapp, tmp_path):
     s = w.data.sweeps[w.a][2]
     o = w.options(s)
     assert (o.drift_dx, o.drift_dy, o.updown) == (3, -2, "recorded")
-    w._disp(w.data.image(w.a, "z_trace")[0], s, "z_trace")
+    w._disp(w.data.image(w.a, "z_trace")[0], w.a, "z_trace")
     assert (w.sb_dx.value(), w.sb_dy.value()) == (3, -2) and not w.sb_dx.isEnabled()
     w.cmb_updown.setCurrentIndex(2)
     assert (w.options(s).drift_dx, w.options(s).updown) == (0, "off")
@@ -165,4 +168,28 @@ def test_player_draws_event_labels_with_braces(qapp, tmp_path):
     json.dump(doc, open(os.path.join(os.path.dirname(path), "TIMELINE.json"), "w"))
     w = P.Player(P.DayData(path, None))
     assert w.data.timeline and w.data.timeline["events"][0]["label"] == label
+    w.close()
+
+
+def test_player_lock_keeps_b_and_drag_sets_the_distance(qapp, tmp_path):
+    """Operator 2026-11-19: turning 'Lock B to A' on must not move B; the A-B distance comes
+    from where B is (drag B to change it), not from a separate count box."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "replay"))
+    import sweep_player as P
+    path, _ = _record_emulator_session(qapp, tmp_path, 1)
+    w = P.Player(P.DayData(path, 4))                           # 4-row sweeps: several
+    n = len(w.data.sweeps)
+    assert n >= 5 and not hasattr(w, "spin_off")
+    w.chk_lock.setChecked(False)
+    w.seek(0); w.b = 3; w.seek(0)
+    assert (w.a, w.b) == (0, 3)
+    w.chk_lock.setChecked(True)                                # locking never moves B
+    assert (w.a, w.b) == (0, 3)
+    w.seek(1)                                                  # B keeps its distance
+    assert w.b == 4
+    w.cur_b.setValue(w.data.sweeps[2][2]["t_end"])             # drag B next to A
+    w._drag_b(w.cur_b)
+    assert w.b == 2
+    w.seek(2)
+    assert w.b == 3
     w.close()

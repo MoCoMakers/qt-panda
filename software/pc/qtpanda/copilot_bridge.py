@@ -536,11 +536,19 @@ class CopilotBridge:
                                 "kp": w._cs_kp,
                                 "ki": w._cs_ki}
                         applied = {}
-                        for key, box in spin.items():
-                            if key in body:
-                                box.setValue(type(box.value())(body[key]))
-                                applied[key] = box.value()
-                        w._on_cs_apply_settings()
+                        # Attribution (2026-11-05): these commands were journalled as 'human'.
+                        # Apply sends every value now, so the red-box push the spin boxes would
+                        # schedule (150 ms later, outside this override) is cancelled.
+                        w.stm.src_override = "agent"
+                        try:
+                            for key, box in spin.items():
+                                if key in body:
+                                    box.setValue(type(box.value())(body[key]))
+                                    applied[key] = box.value()
+                            w._on_cs_apply_settings()
+                            w._cs_geom_timer.stop()
+                        finally:
+                            w.stm.src_override = None
                         logger.info(f"[copilot] scan settings {applied}")
                         return {"ok": True, "applied": applied}
                     if path == "/ui":

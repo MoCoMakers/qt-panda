@@ -48,6 +48,17 @@ def run(day, first, last, outdir, opts=None):
     by_label = {lab: k for k, lab in enumerate(D.numbers)}
     idx = [by_label[f"#{n}"] for n in range(first, last + 1) if f"#{n}" in by_label]
     idx = [i for i in idx if D.sweeps[i][2]["lines"] >= 0.95 * D.sweeps[i][1]["image_height"]]
+    # Audit 2026-11-05: solve() refuses cross-hatch and scan paths only when given a block, and
+    # the replay index keeps no block for rasters, so the refusal never fired here and
+    # transposed or rotated frames were matched as plain rasters.  Check every sweep instead.
+    bad = [D.numbers[i] for i in idx
+           if D.sweeps[i][2]["dir"] == "frame" or D.sweeps[i][2].get("transposed")
+           or D.orientation(i).quarter_turns != 0]
+    if bad:
+        raise NotImplementedError(
+            "fiducial drift: plain unrotated raster sweeps only (D64; cross-hatch, rotated "
+            f"rasters and scan paths are not solved yet): {', '.join(bad[:8])}"
+            + (" …" if len(bad) > 8 else ""))
     sweeps, imgs = [], {"e_trace": [], "z_trace": [], "z_retrace": []}
     for i in idx:
         fp, ix, s = D.sweeps[i]

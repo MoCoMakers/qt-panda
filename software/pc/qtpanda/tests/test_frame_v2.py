@@ -125,6 +125,22 @@ def test_seq_counts_drops_and_truncated_tail(tmp_path):
     assert len(list(frame_logger.read_records(p))) == 37
 
 
+def test_damaged_region_mid_file_is_skipped(tmp_path):
+    """A hard crash tore records in the middle of a file (2026-11-12, 2 x 6170 bytes):
+    reading resyncs on the next valid record and keeps both sides."""
+    p, _ = _log(tmp_path, _recs(), "a")
+    whole = list(frame_logger.read_records(p))
+    size = len(open(p, "rb").read()) // len(whole)
+    data = open(p, "rb").read()
+    torn = bytes([0, 0, 0xff, 0x7f]) * 9 + data[5 * size: 5 * size + size // 2]   # junk + half a record
+    with open(p, "wb") as f:
+        f.write(data[:5 * size] + torn + data[5 * size:])
+    skipped = []
+    got = list(frame_logger.read_records(p, skipped))
+    assert len(skipped) == 1 and skipped[0] == (5 * size, len(torn))
+    assert [r["line"] for r in got] == [r["line"] for r in whole]
+
+
 # ------------------------------------------------------------------ B3 timebase
 def test_timebase_epochs_wrap_and_lower_envelope():
     rng = np.random.default_rng(2)

@@ -4,7 +4,10 @@ The continuous-scan push stream (binary 'L' frames: line number + per-pixel
 averaged Z and error, up to ~48.8 Hz at 512 px) previously painted the raster
 and evaporated — the 2026-07-09 EMI test frames survive only as screenshots.
 This module writes every frame verbatim to disk, before any GUI fan-out, so a
-run can be replayed pixel-identically (see replay_frames.py) and analyzed raw.
+run can be replayed (replay/sweep_player.py; replay_frames.py rebuilds the final live buffers)
+and analyzed raw.  For images use read_records(): read_frames() drops the line header flags
+(cross-hatch transpose, rotation, slew, clamp) and the CRC status, so it must never feed a
+display (audit 2026-11-05).
 
 Qt-free.  The GUI connects ``on_line`` to ScanController.lineReady *ahead of*
 the LiveRaster connection (Qt invokes slots in connection order), so a frame
@@ -235,19 +238,60 @@ class FrameLogger:
 _CHUNK = 8 << 20
 
 
-def read_records(path):
+def _record_size_at(buf, pos):
+    """Size of a plausible record whose header starts at buf[pos], else None.
+    Plausible = known magic, 1..4096 pixels, PC time inside 2020..2040.
+    Caller guarantees the full header is in buf."""
+    m = buf[pos]
+    if m == _MAGIC:
+        _, t, _line, n = _REC_HEAD.unpack_from(buf, pos)
+        size = _REC_HEAD.size + 8 * n
+    elif m == _MAGIC_G:
+        _, t, _line, n = _G_HEAD.unpack_from(buf, pos)[:4]
+        size = _G_HEAD.size + 22 * n
+    else:
+        return None
+    if not (0 < n <= 4096 and 1.58e9 < t < 2.21e9):
+        return None
+    return size
+
+
+def _plausible_at(need, view):
+    """True when a plausible record starts at the read position and is followed by
+    another plausible record header or by end of file (resync after a damaged region)."""
+    if not need(_G_HEAD.size):
+        return False
+    buf, pos = view()
+    size = _record_size_at(buf, pos)
+    if size is None:
+        return False
+    if not need(size + 1):
+        return need(size)                 # record runs exactly to EOF
+    if not need(size + _G_HEAD.size):
+        return False
+    buf, pos = view()
+    return _record_size_at(buf, pos + size) is not None
+
+
+def read_records(path, skipped=None):
     """Yield every record as a dict: always t, line, z, err, fmt; for 'G' records also tick,
     boot, seq, frame, path_id, flags, torn, sum_adc, sum_log, n_valid, n_clip, n_lost.
-    Stops cleanly at a truncated trailing record (crash mid-write).  Reads 8 MB chunks and
-    parses records out of them; arrays are views into the chunk (audit Q2: 3 reads per record
-    dominated index builds on 1 GB days)."""
+    Stops cleanly at a truncated trailing record (crash mid-write).  A damaged region in the
+    middle (a hard crash tore a record, 2026-11-12) is skipped up to the next valid record
+    instead of losing the rest of the file; pass a list as `skipped` to receive
+    (file_offset, n_bytes) per skipped region.  Reads 8 MB chunks and parses records out of
+    them; arrays are views into the chunk (audit Q2: 3 reads per record dominated index
+    builds on 1 GB days)."""
+    if skipped is None:
+        skipped = []
     with open(path, "rb") as f:
-        buf, pos = b"", 0
+        buf, pos, base = b"", 0, 0        # base = file offset of buf[0]
 
         def need(k):
-            nonlocal buf, pos
+            nonlocal buf, pos, base
             if len(buf) - pos >= k:
                 return True
+            base += pos
             buf = buf[pos:] + f.read(max(_CHUNK, k))
             pos = 0
             return len(buf) >= k
@@ -287,7 +331,17 @@ def read_records(path):
                 pos = o
                 yield rec
             else:
-                raise ValueError(f"bad record magic {m:#x} in {path}")
+                # Damaged region (a record torn by a hard crash, 2026-11-12): skip to the next
+                # byte where a plausible record starts and is followed by another record or EOF.
+                start = base + pos
+                while True:
+                    pos += 1
+                    if not need(1):
+                        skipped.append((start, base + pos - start))
+                        return
+                    if _plausible_at(need, lambda: (buf, pos)):
+                        break
+                skipped.append((start, base + pos - start))
 
 
 def read_frames(path):

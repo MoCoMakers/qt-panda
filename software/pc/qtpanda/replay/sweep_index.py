@@ -152,7 +152,11 @@ def _rate_timeline(frames_path, sidecar, t0):
 def load_records(frames_path):
     """(records, v2) of a file: records = [(t, line, z, e)]; v2 = the full 'G' record dicts when
     every record is one (FW 5.7 LFMT 2), else None."""
-    recs = list(frame_logger.read_records(frames_path))
+    skipped = []
+    recs = list(frame_logger.read_records(frames_path, skipped))
+    if skipped:
+        print(f"  WARNING {os.path.basename(frames_path)}: skipped {len(skipped)} damaged "
+              f"region(s), {sum(n for _o, n in skipped)} bytes (crash); records on both sides kept")
     records = [(r["t"], r["line"], r["z"], r["err"]) for r in recs]
     return records, (recs if recs and all(r["fmt"] == 2 for r in recs) else None)
 
@@ -185,9 +189,10 @@ def _wrap_frames(records, H, skip=()):
 
 def _line_flags(sweeps, v2, skip, lrpt):
     """Per sweep from the 'G' headers and status: transposed (flag 0x01, majority), line repeat
-    (0x02), offset-slew lines (0x08), torn and CRC-bad records, and lines dropped (sequence
-    gaps between the usable records, less the CRC-bad lines that filled them; a CRC-bad
-    record's own sequence number is never read)."""
+    (0x02), offset-slew lines (0x08), DAC-clamped lines (0x10, FW 5.8; absent from indexes
+    built before it: read n_clamped with .get("n_clamped", 0)), torn and CRC-bad records, and
+    lines dropped (sequence gaps between the usable records, less the CRC-bad lines that filled
+    them; a CRC-bad record's own sequence number is never read)."""
     for s in sweeps:
         ids = range(s["first_record"], s["last_record"] + 1)
         good = [k for k in ids if k not in skip]
@@ -197,6 +202,10 @@ def _line_flags(sweeps, v2, skip, lrpt):
                                                            for f in fl) else 1
         s["slewed_lines"] = [k for k in good if int(v2[k].get("flags", 0)) & reconstruct.FLAG_SLEW]
         s["n_slewed"] = len(s["slewed_lines"])
+        s["clamped_lines"] = [k for k in good if int(v2[k].get("flags", 0)) & reconstruct.FLAG_CLAMPED]
+        s["n_clamped"] = len(s["clamped_lines"])
+        s["motor_lines"] = [k for k in good if int(v2[k].get("flags", 0)) & reconstruct.FLAG_MOTOR]
+        s["n_motor"] = len(s["motor_lines"])           # FW 5.9: lines with a motor step
         s["n_torn"] = sum(1 for k in good if v2[k].get("torn"))
         s["n_crc_bad"] = sum(1 for k in ids if k in skip)
         seqs = np.array([v2[k]["seq"] for k in good], np.int64)

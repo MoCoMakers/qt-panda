@@ -12,6 +12,7 @@ import pyqtgraph as pg
 import tifffile
 
 import data_paths
+import observer
 import session_journal
 import settings_store
 import reconstruct
@@ -90,13 +91,15 @@ class SweepSnapshotWindow(QWidget):
             row=2, col=0, colspan=2)
         self.last_rec = None
 
-    def set_recommendation(self, dx, dy, r):
+    def set_recommendation(self, dx, dy, r, frame_kind):
         """Update the recommended spin-box values (absolute, i.e. current
-        setting + measured residual between the two panels)."""
-        self.last_rec = (dx, dy, r)
+        setting + measured residual between the two panels).  The values are in the frame's
+        fast/slow axes, as the calibration is applied (X = fast, Y = slow); frame_kind says
+        which physical axis was fast ("X-fast" or "Y-fast", cross-hatch odd frames)."""
+        self.last_rec = (dx, dy, r, frame_kind)
         self._lbl_rec.setText(
             f"Recommended up/down calibration:  X = {dx}   Y = {dy}   "
-            f"(match r={r:.2f})")
+            f"(match r={r:.2f}; measured on a {frame_kind} frame)")
 
     def take(self, key, arr, levels, lut):
         img = self._imgs[key]
@@ -149,11 +152,13 @@ class LiveRaster(QWidget):
         self._scan_size_nm = 160.0
         self._xo_nm        = 0.0
         self._yo_nm        = 0.0
-        # Scan path transform (FW 5.7 SROT, scan_paths.transform): the raster
-        # image is in the scan frame, the firmware adds XOFS/YOFS after the
-        # rotation, in the stage frame (A12).  Q15 like the firmware.
-        self._rot_cs = (1.0, 0.0)
-        self._rot_swap = False
+        # Scan path transform of the running scan (SROT, Q15 like the firmware) and the
+        # firmware's cross-hatch order (FW 5.8 XORD swaps first).  The fold buffers stay in the
+        # scan frame; every displayed or saved image goes through observer.to_observer (D69).
+        # Until the first RUN: an unrotated raster (what the firmware does after boot).
+        self._rot_q = (observer.Q15, 0)
+        self._swap_first = False
+        self._obs_side = 1.0                      # observer image side / scan size (rects)
         # Non-raster view (set_external_images): the image is gridded on the
         # transformed (stage-frame) positions and spans _ext_span x scan size.
         self._ext_mode = False
@@ -227,7 +232,18 @@ class LiveRaster(QWidget):
         conv = ("peaks bright" if self._peaks_bright
                 else "RAW values (peaks dark)")
         return (f"Z: topography   {err}   [{conv}]   "
-                "(forward trace; retrace kept in saved frames)")
+                "(forward trace; retrace kept in saved frames)   ·   "
+                + observer.describe(self._orientation()))
+
+    def _orientation(self):
+        """observer.Orientation of what the panels hold now (D69): a position grid in the
+        non-raster view, else the running scan's rotation and cross-hatch order with the parity
+        of the frame being painted (the fold's last line)."""
+        if self._ext_mode:
+            return observer.grid()
+        fold = getattr(self, "_fold", None)
+        return observer.raster(self._rot_q[0], self._rot_q[1],
+                               bool(fold is not None and fold.transposed), self._swap_first)
 
     def _z_display(self, arr):
         return reconstruct.z_display(arr, self._peaks_bright)
@@ -246,10 +262,14 @@ class LiveRaster(QWidget):
         root.setSpacing(3)
 
         # ---- Top control bar -------------------------------------------------
+        # The description gets its own word-wrapped line (2026-11-12): in the control bar its
+        # ~900 px of unwrapped text set the whole Continuous Scan tab's minimum width, so the
+        # boxes above overlapped on any window under ~2400 px.
+        self._lbl_desc = QLabel(self._desc_text())
+        self._lbl_desc.setWordWrap(True)
+        root.addWidget(self._lbl_desc)
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        self._lbl_desc = QLabel(self._desc_text())
-        bar.addWidget(self._lbl_desc)
         bar.addStretch()
 
         self._btn_autolevel = QPushButton("Auto levels")
@@ -345,6 +365,29 @@ class LiveRaster(QWidget):
         bar.addWidget(self._sb_drift_y)
         for sb in (self._sb_drift_x, self._sb_drift_y):
             sb.valueChanged.connect(self._set_drift)
+
+        # D76: how cross-hatch odd frames are placed (one setting for live, replay and exports:
+        # reconstruct.XHATCH_ODD).  The 90-degree turn matched the X-fast frames on the
+        # 2026-11-12 bench data; whether a further mirror is needed is open (rotation study).
+        bar.addWidget(QLabel("Cross-hatch odd:"))
+        self._cmb_xodd = QComboBox()
+        for mode in reconstruct.XHATCH_ODD_MODES:
+            self._cmb_xodd.addItem(reconstruct.XHATCH_ODD_LABELS[mode], mode)
+        saved = str(self._settings.value("xhatch_odd_mode", reconstruct.XHATCH_ODD["mode"]))
+        try:
+            reconstruct.set_xhatch_odd_mode(saved)           # old names (turn, ...) map over
+        except ValueError:
+            pass
+        self._cmb_xodd.setCurrentIndex(self._cmb_xodd.findData(reconstruct.XHATCH_ODD["mode"]))
+        self._cmb_xodd.setToolTip(
+            "How cross-hatch odd (Y-fast) frames are placed so both parities render the same "
+            "morphology (D76): the image as acquired turned 0/90/180/270° clockwise, each with "
+            "or without a left-right mirror.  0° + mirror (default) matched the X-fast frames on "
+            "the 2026-11-12 bench data; 180° tied.  90° + mirror is the commanded transpose (did "
+            "not match).  Live: applies from the next line.  Replay and exports use the same "
+            "setting.")
+        self._cmb_xodd.currentIndexChanged.connect(self._xodd_changed)
+        bar.addWidget(self._cmb_xodd)
 
         self._btn_snaps = QPushButton("Compare Sweeps")
         self._btn_snaps.setMaximumWidth(110)
@@ -446,15 +489,14 @@ class LiveRaster(QWidget):
         self._xo_nm = xo_nm
         self._yo_nm = yo_nm
 
-    def set_scan_transform(self, rotation_deg: float = 0.0, swap: bool = False):
-        """The scan path transform of the running scan (path block 'transform', SROT), used by
-        the right-click recenter (A12).  rotation_deg as in scan_paths.make_block; swap=True
-        only while the raster panel shows a cross-hatch odd frame in its own (transposed)
-        orientation.  Default: no rotation, no swap (FW <= 5.6 behaviour)."""
-        import scan_paths
-        c, s = scan_paths.rot_q15(rotation_deg)
-        self._rot_cs = (c / scan_paths.Q15, s / scan_paths.Q15)
-        self._rot_swap = bool(swap)
+    def set_scan_transform(self, cos_q15, sin_q15, swap_first):
+        """The running scan's transform, set at every RUN (D69): the rotation the firmware is
+        sent (SROT, Q15) and whether it transposes cross-hatch odd frames before rotating
+        (FW >= 5.8, cap XORD).  Every argument is required: the panels and the right-click
+        recenter are only right if this matches what the firmware runs."""
+        self._rot_q = (int(cos_q15), int(sin_q15))
+        self._swap_first = bool(swap_first)
+        self._lbl_desc.setText(self._desc_text())
 
     def auto_range(self):
         """Fit both image viewboxes to their content ('View All')."""
@@ -469,7 +511,12 @@ class LiveRaster(QWidget):
         so the half-line-resolution image spans (2*half) wide x H tall."""
         # With Y-folding, one frame = H rows covering the same physical span
         # as the half-line's `_half` columns -> square pixels (H == px/2).
-        rect = pg.QtCore.QRectF(0, 0, float(self._half), float(self._H))
+        # D69: the panels show the observer-frame image, whose side is _obs_side scan sizes
+        # (1 for quarter turns, the rotated square's bounding box otherwise), centred on the
+        # scan centre: the view keeps one coordinate system whatever the rotation.
+        f = self._obs_side
+        w, h = float(self._half), float(self._H)
+        rect = pg.QtCore.QRectF(w * (1 - f) / 2, h * (1 - f) / 2, w * f, h * f)
         for img in (self._img_zt, self._img_zr, self._img_et, self._img_er):
             img.setRect(rect)
 
@@ -627,22 +674,32 @@ class LiveRaster(QWidget):
         self._snap_win.raise_()
 
     def _take_snapshot(self, key):
+        # The residual is measured in the scan frame (where the calibration acts); the window
+        # shows what the main panels show, the observer frame (D69).
         arr = np.array(self._e_disp(self._e_trace), copy=True)
         self._snap_win.take(
-            key, arr,
+            key, observer.to_observer(arr, self._orientation()),
             self._hist_e.getLevels(),
             self._hist_e.gradient.getLookupTable(512))
         # Once per cycle (at the down capture, the line-counter wrap) compute
         # the residual shift between the two corrected panels; the
         # recommendation is absolute: current spin values + residual, so
         # "dialed in" reads back your own settings.
+        transposed = bool(self._fold.transposed)
         if key == "up":
-            self._snap_up = arr
+            self._snap_up, self._snap_up_t = arr, transposed
         elif (getattr(self, "_snap_up", None) is not None
-                and self._snap_up.shape == arr.shape):
+                and self._snap_up.shape == arr.shape
+                and getattr(self, "_snap_up_t", None) == transposed):
             dx, dy, r = _sweep_residual(self._snap_up, arr)
+            if transposed:
+                # Audit 2026-11-05: a cross-hatch odd frame sits in the buffer in physical axes
+                # (reconstruct.odd_to_physical, D76), but LiveFold applies the calibration in the
+                # frame's own fast/slow axes, so the measured shift maps back first.
+                dx, dy = reconstruct.odd_shift_to_frame(dx, dy)
             ex, ey = self._updown_eff()
-            self._snap_win.set_recommendation(ex + dx, ey + dy, r)
+            self._snap_win.set_recommendation(ex + dx, ey + dy, r,
+                                              "Y-fast" if transposed else "X-fast")
 
     def _row_align_changed(self, *_):
         self._settings.setValue(
@@ -651,6 +708,13 @@ class LiveRaster(QWidget):
         self._settings.setValue(
             "row_align_method", self._cmb_rowalign.currentText())
         self._push_all_images(auto=True)
+
+    def _xodd_changed(self, *_):
+        mode = self._cmb_xodd.currentData()
+        reconstruct.set_xhatch_odd_mode(mode)
+        self._settings.setValue("xhatch_odd_mode", mode)
+        self._obs_desc = None                    # relabel on the next repaint
+        print(f"[RASTER] cross-hatch odd frames: {mode} (D76)")
 
     def _peaks_changed(self, on):
         self._peaks_bright = bool(on)
@@ -681,19 +745,26 @@ class LiveRaster(QWidget):
             return np.where(painted[:, None], out, 0.0).astype(np.float32)
         return reconstruct.plane_level(a)
 
+    def _align(self, a):
+        """Row align along the scan line that wrote each pixel (D75): mid cross-hatch the buffer
+        holds both parities, and levelling it all along the painting parity left the previous
+        frame's line offsets as 90-degree stripes (bench 2026-11-12).  Position grids
+        (non-raster paths) are levelled along rows."""
+        method = self._cmb_rowalign.currentText()
+        if self._ext_mode:
+            return reconstruct.align_lines(a, method, False)
+        return reconstruct.align_lines_mixed(a, method, self._fold.pix_t)
+
     def _z_disp(self, arr):
         arr = self._plane(self._z_display(arr))
         if self._chk_rowalign.isChecked():
-            # along the scan lines: columns while a cross-hatch odd frame paints (Oct 29 audit)
-            return reconstruct.align_lines(arr, self._cmb_rowalign.currentText(),
-                                           self._fold.transposed)
+            return self._align(arr)
         return arr
 
     def _e_disp(self, arr):
         a = self._plane(self._e_display(arr))
         if self._chk_rowalign.isChecked():
-            a = reconstruct.align_lines(a, self._cmb_rowalign.currentText(),
-                                        self._fold.transposed)
+            a = self._align(a)
         return a
 
     # Repaint budget (A9).  Plane level (two plane fits per repaint), Row align
@@ -728,16 +799,35 @@ class LiveRaster(QWidget):
         if z is not None:
             self._curve.setData(np.linspace(0.0, self._scan_size_nm, len(z)), self._z_display(z))
             self._last_line_z = None
+            # the latest line runs along the frame's fast axis: commanded Y on cross-hatch odd
+            # frames (shown along X since the D76 turn)
+            axis = (f"odd frame fast axis ({reconstruct.XHATCH_ODD_LABELS[reconstruct.XHATCH_ODD['mode']]})"
+                    if self._fold.transposed else "X (fast axis)")
+            if getattr(self, "_line_axis", None) != axis:
+                self._line_axis = axis
+                self._plt_line.setLabel('bottom', axis, units='nm')
         t1 = time.monotonic()
         gap = self.REPAINT_MIN_S_COSTLY if self._costly_display() else self.REPAINT_MIN_S
         self._last_repaint = t0
         self._next_repaint = t0 + max(gap, (t1 - t0) / self.REPAINT_DUTY)
 
     def _push_all_images(self, auto: bool):
-        self._img_zt.setImage(self._z_disp(self._z_trace), autoLevels=auto)
-        self._img_zr.setImage(self._z_display(self._z_retrace), autoLevels=auto)
-        self._img_et.setImage(self._e_disp(self._e_trace), autoLevels=auto)
-        self._img_er.setImage(self._e_display(self._e_retrace), autoLevels=auto)
+        # Corrections in the scan frame (display convention, plane, row align along the scan
+        # lines), then the observer frame as the last step before the screen (D69).
+        o = self._orientation()
+        side = observer.side_factor(o)
+        if side != self._obs_side:
+            self._obs_side = side
+            self._apply_physical_rects()
+        if getattr(self, "_obs_desc", None) != (o.cos_q15, o.sin_q15, o.transposed, o.in_dac_frame):
+            self._obs_desc = (o.cos_q15, o.sin_q15, o.transposed, o.in_dac_frame)
+            self._lbl_desc.setText(self._desc_text())
+        def obs(a):
+            return observer.to_observer(a, o)
+        self._img_zt.setImage(obs(self._z_disp(self._z_trace)), autoLevels=auto)
+        self._img_zr.setImage(obs(self._z_display(self._z_retrace)), autoLevels=auto)
+        self._img_et.setImage(obs(self._e_disp(self._e_trace)), autoLevels=auto)
+        self._img_er.setImage(obs(self._e_display(self._e_retrace)), autoLevels=auto)
 
     def _user_grabbed_levels(self, region):
         """A histogram level triangle is being dragged by the mouse: go
@@ -786,25 +876,16 @@ class LiveRaster(QWidget):
 
     def view_to_offset(self, px, py):
         """Image view coordinates -> new scan offsets (nm), centred on the clicked point.
-        View coords are the physical rect (_apply_physical_rects: width half, height H).
-        CR6 (2026-10-25): X divided by 2*half (the pre-fold width), so a right-click
-        recentred X up to a quarter scan short.
-        A12: the raster image is in the scan frame, but the firmware adds the offsets after
-        sp_transform (rotate about the centre, then the cross-hatch transpose), in the stage
-        frame, so the displacement goes through the same transform.  XOFS/YOFS/SCSZ share one
-        nm->LSB scale, so rotating in nm equals rotating in position units.  The non-raster
-        grid is already in the stage frame (no rotation) and spans _ext_span scan sizes."""
-        if self._ext_mode:
-            size = self._scan_size_nm * self._ext_span
-            return (self._xo_nm + ((px / self._half) - 0.5) * size,
-                    self._yo_nm + ((py / self._H) - 0.5) * size)
-        u = ((px / self._half) - 0.5) * self._scan_size_nm
-        v = ((py / self._H) - 0.5) * self._scan_size_nm
-        c, s = self._rot_cs
-        dx, dy = u * c - v * s, u * s + v * c
-        if self._rot_swap:
-            dx, dy = dy, dx
-        return (self._xo_nm + dx, self._yo_nm + dy)
+        View coords: the scan square is (0, 0, half, H) (_apply_physical_rects), centred on the
+        scan centre.  CR6 (2026-10-25): X divided by 2*half (the pre-fold width), so a
+        right-click recentred X up to a quarter scan short.
+        D69: the panels show the observer frame (the scan rotation and cross-hatch transpose
+        already undone), and the firmware adds XOFS/YOFS in the DAC frame, so a click maps to a
+        DAC displacement with no rotation; only the DAC -> observer hardware map is inverted
+        (identity until the bench check).  The non-raster grid spans _ext_span scan sizes."""
+        fx, fy = observer.dac_offset(px / self._half - 0.5, py / self._H - 0.5)
+        size = self._scan_size_nm * (self._ext_span if self._ext_mode else 1.0)
+        return (self._xo_nm + fx * size, self._yo_nm + fy * size)
 
     # -------------------------------------------------------------------------
     # Buttons
@@ -849,10 +930,23 @@ class LiveRaster(QWidget):
         ts   = datetime.now().strftime("%Y%m%d_%H%M%S") + session_journal.tag()
         base = self._settings.value("save/basename", "scan", type=str)
 
-        tifffile.imwrite(f"{folder}/{base}_z_trace_{ts}.tiff",     self._z_trace)
-        tifffile.imwrite(f"{folder}/{base}_z_retrace_{ts}.tiff",   self._z_retrace)
-        tifffile.imwrite(f"{folder}/{base}_err_trace_{ts}.tiff",   self._e_trace)
-        tifffile.imwrite(f"{folder}/{base}_err_retrace_{ts}.tiff", self._e_retrace)
+        # TIFFs: stored values in the observer frame, the geometry the panels show (D69); the
+        # orientation that was applied goes next to them.  The .bin below stays the raw fold
+        # buffer (scan frame), as its name says.
+        o = self._orientation()
+        meta = {"orientation": observer.describe(o), "observer": o.as_dict(),
+                "scan_size_nm": self._scan_size_nm * (self._ext_span if self._ext_mode else 1.0),
+                "image_span_nm": (self._scan_size_nm * (self._ext_span if self._ext_mode else 1.0)
+                                  * observer.side_factor(o)),
+                "x_offset_nm": self._xo_nm, "y_offset_nm": self._yo_nm,
+                "updown_cal": self.updown_cal()}
+        for name, buf in (("z_trace", self._z_trace), ("z_retrace", self._z_retrace),
+                          ("err_trace", self._e_trace), ("err_retrace", self._e_retrace)):
+            tifffile.imwrite(f"{folder}/{base}_{name}_{ts}.tiff",
+                             observer.to_observer(buf, o), metadata=meta)
+        import json
+        with open(f"{folder}/{base}_orientation_{ts}.json", "w") as fh:
+            json.dump(meta, fh, indent=1, default=str)
 
         # Raw binary: per row, uint16 line + int32 z[W] + int32 err[W] (trace).
         with open(f"{folder}/{base}_raw_{ts}.bin", 'wb') as fh:

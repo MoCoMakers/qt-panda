@@ -92,40 +92,45 @@ def _fw_stage_offset(scan_disp_nm, rotation_deg, swap):
     return tx / 1000.0, ty / 1000.0
 
 
-@pytest.mark.parametrize("deg,swap", [(0.0, False), (30.0, False), (90.0, False),
-                                      (-45.0, False), (30.0, True)])
-def test_a12_recenter_follows_the_scan_transform(lr, deg, swap):
+# Updated 2026-12-17.  These tests were written for A12 (2026-10-24: the right-click recenter
+# FOLLOWED the scan rotation).  D69 (2026-11-05) deliberately changed that: the panels show the
+# observer frame (rotation and cross-hatch transpose already undone) and the firmware adds
+# XOFS/YOFS in the DAC frame, so a click maps to an offset with NO rotation (live_raster.
+# view_to_offset).  The tests had kept the old A12 expectation (and the old call form) since then.
+# They now check the D69 contract: the click -> offset map does not depend on the rotation or the
+# transform order.  (Not yet verified on the bench with a rotated scan.)
+@pytest.mark.parametrize("deg,swap_first", [(0.0, False), (30.0, False), (90.0, False),
+                                            (-45.0, False), (30.0, True)])
+def test_d69_recenter_is_rotation_independent(lr, deg, swap_first):
     lr.set_scan_geometry(40.0, 3.0, -2.0)
-    lr.set_scan_transform(deg, swap=swap)
+    lr.set_scan_transform(*scan_paths.rot_q15(deg), swap_first)
     half, H = lr._half, lr._H
     for px, py in ((half, H / 2), (half / 2, 0), (0.3 * half, 0.8 * H)):
         u = (px / half - 0.5) * 40.0
         v = (py / H - 0.5) * 40.0
-        ex, ey = _fw_stage_offset((u, v), deg, swap)
         x, y = lr.view_to_offset(px, py)
-        assert (x - 3.0, y + 2.0) == pytest.approx((ex, ey), abs=2e-3)
+        assert (x - 3.0, y + 2.0) == pytest.approx((u, v), abs=2e-3)
 
 
-def test_a12_default_is_unrotated(lr):
+def test_d69_rotation_does_not_move_the_recenter(lr):
     lr.set_scan_geometry(30.0, 2.0, -1.0)
     assert lr.view_to_offset(256, 128) == pytest.approx((17.0, -1.0))
-    lr.set_scan_transform(90.0)
-    # +X in the image is +Y on the stage after a +90 deg rotation (cos 0, sin 1)
-    assert lr.view_to_offset(256, 128) == pytest.approx((2.0, 14.0), abs=1e-3)
-    lr.set_scan_transform()
+    lr.set_scan_transform(*scan_paths.rot_q15(90.0), False)
+    assert lr.view_to_offset(256, 128) == pytest.approx((17.0, -1.0), abs=1e-3)
+    lr.set_scan_transform(*scan_paths.rot_q15(0.0), False)
     assert lr.view_to_offset(256, 128) == pytest.approx((17.0, -1.0))
 
 
 def test_a12_grid_view_is_stage_frame(lr):
-    """The non-raster grid is binned on transformed positions: no rotation, its own span."""
+    """The non-raster grid is binned on transformed positions with its own span; back on the
+    raster, the D69 observer frame again maps a click with no rotation."""
     lr.set_scan_geometry(30.0, 0.0, 0.0)
-    lr.set_scan_transform(45.0)
+    lr.set_scan_transform(*scan_paths.rot_q15(45.0), False)
     z = np.zeros(lr._z_trace.shape, np.float32)
     lr.set_external_images(z, z, frame=0, span=1.5)
     assert lr.view_to_offset(lr._half, lr._H / 2) == pytest.approx((22.5, 0.0))
-    lr.update_line(0, *_line(np.random.default_rng(0)))        # back to the raster: rotated
-    assert lr.view_to_offset(lr._half, lr._H / 2) == pytest.approx(
-        (15.0 * math.cos(math.radians(45)), 15.0 * math.sin(math.radians(45))), abs=1e-3)
+    lr.update_line(0, *_line(np.random.default_rng(0)))        # back to the raster
+    assert lr.view_to_offset(lr._half, lr._H / 2) == pytest.approx((15.0, 0.0), abs=1e-3)
 
 
 # ---------------------------------------------------------------- A13

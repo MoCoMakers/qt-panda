@@ -6,7 +6,10 @@ describes a scan: `block(spec)` returns the scan_paths block that the GUI record
 sidecar and turns into firmware commands (scan_paths.fw_commands).  Experimental paths are
 selectable only when the firmware reports the SPTH capability (FW 5.7; the emulator too),
 and any combination the firmware's integer path maths cannot run (scan_paths.fw_check) is
-shown and blocks RUN.  Design: docs/test-plans/scan-path-design.md, D32, D38.
+shown and blocks RUN.  So are rotation with cross-hatch on firmware without XORD (FW 5.7 turns
+the odd frames the wrong way) and a rotated raster whose corners leave the X/Y DAC range (the
+firmware clamps them).  With XORD (FW 5.8) blocks carry sequence version 2.
+Design: docs/test-plans/scan-path-design.md, D32, D38.
 """
 import math
 
@@ -50,6 +53,10 @@ PARAMS = {
     "custom": [],
 }
 
+# X/Y DAC range in firmware position units (DAC LSB x 16): MIN_DAC_OUT << 4 .. MAX_DAC_OUT << 4.
+# Above MAX << 4 the sigma-delta dither can already clamp, so that is the usable top.
+POS_MIN, POS_MAX = -32768 << 4, 32767 << 4
+
 FW_CHECK_REASON = {1: "frame too long for the firmware's integer path maths (ticks per frame)",
                    2: "too many turns (or precession) for this frame length",
                    3: "loops must be 1-256", 4: "no firmware mode for this path",
@@ -90,6 +97,24 @@ def derived(block, scan_nm, isr_hz, npx=None):
             ("Drive near 158.7 Hz", drive)]
 
 
+def raster_footprint(block):
+    """(x_min, x_max, y_min, y_max) in position units of a raster block's scan window: the
+    corners of the scan square (counter limits, as the firmware projects them) through the
+    block's own integer transform, both cross-hatch parities, at the block's offset."""
+    spec = S.Spec.from_dict(block["spec"])
+    lo = int(S.counter_to_pos(-S.LIMIT, spec.scan_size, 0))
+    hi = int(S.counter_to_pos(S.LIMIT, spec.scan_size, 0))
+    x = np.array([lo, hi, lo, hi], np.int64) + spec.xo
+    y = np.array([lo, lo, hi, hi], np.int64) + spec.yo
+    tr = block.get("transform") or {}
+    cs = (int(tr.get("cos_q15", S.Q15)), int(tr.get("sin_q15", 0)))
+    xs, ys = [], []
+    for swap in (False, True):
+        tx, ty = S.transform(x, y, spec, cs, swap, S.swap_first(block))
+        xs += [int(v) for v in tx]; ys += [int(v) for v in ty]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
 # ----------------------------------------------------------------------------- the widget
 class ScanPathPanel(QtWidgets.QGroupBox):
     """Mode-first scan description.  Emits `changed` whenever the described scan changes."""
@@ -100,7 +125,10 @@ class ScanPathPanel(QtWidgets.QGroupBox):
         super().__init__("Scan", parent)
         self._caps = set()
         self._spec_fn = None                      # callable -> (Spec, scan_nm, isr_hz)
-        self.setFixedWidth(300)
+        # Scales like the other Continuous Scan boxes (operator 2026-11-12): a maximum, not a
+        # fixed width.  The fixed 300 px could not shrink, so on a narrower window it was drawn
+        # over Scan geometry.
+        self.setMaximumWidth(300)
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(6, 4, 6, 4)
         v.setSpacing(3)
@@ -108,6 +136,10 @@ class ScanPathPanel(QtWidgets.QGroupBox):
         self.cmb = QtWidgets.QComboBox()
         for key, label, exp in PATHS:
             self.cmb.addItem(label + ("  (experimental)" if exp and key != "custom" else ""), key)
+        # long item names must not set the panel's minimum width (full text in the popup)
+        self.cmb.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb.setMinimumContentsLength(14)
         v.addWidget(self.cmb)
         self.lbl_gate = QtWidgets.QLabel("")
         self.lbl_gate.setWordWrap(True)
@@ -244,11 +276,15 @@ class ScanPathPanel(QtWidgets.QGroupBox):
         return self.path() == "raster" and self.sb_rot.value() == 0.0 and self.cmb_seq.currentIndex() == 0
 
     def block(self, spec):
+        """The described scan as a scan_paths block.  The sequence version is the transform order
+        of the connected firmware: 2 (transpose, then rotate) when it reports XORD (FW 5.8),
+        else 1 (FW 5.7)."""
         seq = "crosshatch" if self.cmb_seq.currentIndex() == 1 else "none"
         key = self.path()
         if key == "custom":
             raise ValueError("custom paths have no firmware mode (simulation only)")
-        return S.make_block(key, self.params(), spec, rotation_deg=self.sb_rot.value(), sequence=seq)
+        return S.make_block(key, self.params(), spec, rotation_deg=self.sb_rot.value(), sequence=seq,
+                            sequence_version=2 if "XORD" in self._caps else 1)
 
     def problem(self, spec):
         """None if the firmware can run the described scan with `spec`, else a reason."""
@@ -256,7 +292,21 @@ class ScanPathPanel(QtWidgets.QGroupBox):
             return "custom paths are simulation-only (no firmware mode yet)"
         if not self.is_default() and "SPTH" not in self._caps:
             return "needs firmware with scan paths (FW 5.7, SPTH): not reported by the connected firmware"
-        code = S.fw_check(self.block(spec))
+        rotated = S.rot_q15(self.sb_rot.value()) != (S.Q15, 0)
+        if rotated and self.cmb_seq.currentIndex() == 1 and "XORD" not in self._caps:
+            # FW 5.7 rotates before the transpose: odd frames' fast axis at 90 - angle, not
+            # 90 + angle (the same axis as the even frames at 45 degrees), and every frame jumps
+            return "rotation with cross-hatch needs FW 5.8 (XORD)"
+        blk = self.block(spec)
+        if rotated and self.path() == "raster":
+            x0, x1, y0, y1 = raster_footprint(blk)
+            if x0 < POS_MIN or x1 > POS_MAX or y0 < POS_MIN or y1 > POS_MAX:
+                # the firmware clamps X/Y at the DAC limits silently (FW 5.8 flags the lines)
+                return ("the rotated scan square leaves the X/Y DAC range (corners at "
+                        f"x {x0 / 16:+.0f}..{x1 / 16:+.0f}, y {y0 / 16:+.0f}..{y1 / 16:+.0f} DAC "
+                        "codes from centre, limits -32768..+32767): reduce the size, the offset "
+                        "or the angle")
+        code = S.fw_check(blk)
         return FW_CHECK_REASON.get(code, f"fw_check {code}") if code else None
 
     # -- capabilities --------------------------------------------------------------------------
@@ -287,10 +337,10 @@ class ScanPathPanel(QtWidgets.QGroupBox):
     def _on_path(self, *_):
         self.stack.setCurrentIndex(self.cmb.currentIndex())
         exp = dict((k, e) for k, _, e in PATHS)[self.path()]
-        col = "#a86a12" if (exp or not self.is_default()) else "#2a9d4b"
-        self.setStyleSheet(f"QGroupBox{{font-weight:bold;border:2px solid {col};border-radius:5px;"
-                           f"margin-top:7px;padding-top:4px}}QGroupBox::title{{subcontrol-origin:margin;"
-                           f"left:6px;padding:0 3px;color:{col}}}")
+        # Plain group box like its neighbours (operator 2026-11-12; was a green/amber 2 px
+        # border).  A non-default or experimental path is still flagged, in the title.
+        self.setTitle("Scan" if not (exp or not self.is_default())
+                      else ("Scan (experimental path)" if exp else "Scan (non-default path)"))
         self._edited()
 
     def _edited(self, *_):

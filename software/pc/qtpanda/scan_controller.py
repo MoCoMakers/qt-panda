@@ -66,17 +66,25 @@ class ScanController(QObject):
     # root cause of "continuous never finds the morphology" (2026-07-15).
     _POSITION_PER_DAC_LSB = 16   # 2^(POSITION_BITS-20 minus DAC_BITS-16)
 
-    def _nm_to_xy_lsb_span(self, nm: float) -> int:
-        """Convert an XY *span/offset* in nm to firmware 20-bit position
-        units (DAC LSB x 16).
+    def _nm_to_lsb_span(self, nm: float, axis: str) -> int:
+        """Convert a span/offset in nm along `axis` ("x" or "y") to firmware 20-bit position
+        units (DAC LSB x 16), with that axis's calibration.
 
         This is a delta (no midpoint offset): the firmware adds scanSize/xo
         directly into the scan-counter projection, then sigma-delta divides
         by 16 on the way to the 16-bit DAC.
         """
-        v = nm / self._cal.piezo_x_nm_per_v
-        return int(round(v / self._cal.dac_x_v_per_lsb
+        if axis not in ("x", "y"):
+            raise ValueError("axis must be 'x' or 'y'")
+        v = nm / getattr(self._cal, f"piezo_{axis}_nm_per_v")
+        return int(round(v / getattr(self._cal, f"dac_{axis}_v_per_lsb")
                          * self._POSITION_PER_DAC_LSB))
+
+    def _nm_to_xy_lsb_span(self, nm: float) -> int:
+        """The scan SIZE (and X offset) in position units.  The firmware has one SCSZ for both
+        axes (a square in DAC codes); the X calibration defines it.  Y offsets use
+        _nm_to_lsb_span(nm, "y") (audit 2026-11-05: YOFS was converted with the X calibration)."""
+        return self._nm_to_lsb_span(nm, "x")
 
     def _pa_to_setpoint_lsb(self, pa: float) -> int:
         """Convert a tunnel-current setpoint in pA to ADC LSB magnitude.
@@ -224,7 +232,7 @@ class ScanController(QObject):
         self.xo_nm = xo_nm
         self.yo_nm = yo_nm
         self._send(f'XOFS {self._nm_to_xy_lsb_span(xo_nm)}')
-        self._send(f'YOFS {self._nm_to_xy_lsb_span(yo_nm)}')
+        self._send(f'YOFS {self._nm_to_lsb_span(yo_nm, "y")}')
 
     # -------------------------------------------------------------------------
     # Feedback parameters

@@ -38,6 +38,6 @@ def test_spiral_scan_end_to_end(tmp_path, device):
     fw = r["fw_settings"]
     assert fw and fw["cmd"].strip() == "RUN" and fw["path"] == 2 and fw["p"][:3] == [8, 2, 1]
     assert fw["lfmt"] == 2 and r["settings_check"] == []    # firmware == GUI intent
-    assert r["sidecar_path"] == "spiral_fermat" and r["firmware"].startswith("QTPANDA-FW 5.7")
+    assert r["sidecar_path"] == "spiral_fermat" and r["firmware"].startswith("QTPANDA-FW 5.9")
     assert r["n_records"] >= 64 and r["replay_path"] == "spiral_fermat"
     assert r["replay_frame_shape"] == [32, 32] and 0.4 < r["replay_coverage"] <= 0.79

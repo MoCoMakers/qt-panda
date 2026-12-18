@@ -60,11 +60,14 @@ def test_fw57_port_positions_identical_to_fw56():
 
 # ------------------------------------------------------------------ protocol
 def test_vers_and_defaults():
-    emu = E.EmulatedSerial(timeout=0.05)
-    assert _ascii(_cmd(emu, "VERS"))[0].startswith("QTPANDA-FW 5.7 CAPS:")
+    emu = E.EmulatedSerial(timeout=0.05)                            # default: FW 5.9
+    v = _ascii(_cmd(emu, "VERS"))[0]
+    assert v.startswith("QTPANDA-FW 5.9 BUILD:") and v.endswith(",XORD,MOTQ")
+    fw57 = E.EmulatedSerial(timeout=0.05, fw="5.7")
+    assert _ascii(_cmd(fw57, "VERS"))[0].startswith("QTPANDA-FW 5.7 CAPS:")
     old = E.EmulatedSerial(timeout=0.05, fw="5.6")
     assert _ascii(_cmd(old, "VERS"))[0].startswith("QTPANDA-FW 5.6 ")
-    emu.close(); old.close()
+    emu.close(); fw57.close(); old.close()
 
 
 def test_busy_refusals_silent_in_prot1_and_counted():
@@ -192,10 +195,14 @@ def test_firmware_sources_match_their_mirrors():
     vals = [int(v) for v in re.findall(r"-?\d+", src.split("{", 1)[1].split("}", 1)[0])]
     assert vals == [int(v) for v in S.SIN_TABLE]                     # generated, not hand-typed
     ino = open(os.path.join(FW, "main.ino")).read()
-    caps = "".join(re.findall(r'"([^"]*)"', ino.split('else if (command == "VERS")', 1)[1].split(";", 1)[0]))
+    # FW 5.8: the reply is printed in pieces (the BUILD stamp is computed): every string literal
+    # of the VERS handler, in order, with the stamp left empty
+    body = ino.split('else if (command == "VERS")', 1)[1].split("}", 1)[0]
+    caps = "".join(re.findall(r'"([^"]*)"', body))
     emu = E.EmulatedSerial(timeout=0.05)
-    assert _ascii(_cmd(emu, "VERS"))[0] == caps
+    assert re.sub(r"BUILD:\S*", "BUILD:", _ascii(_cmd(emu, "VERS"))[0]) == caps
     emu.close()
+    assert caps.startswith("QTPANDA-FW 5.9 BUILD: CAPS:") and caps.endswith(",XORD,MOTQ")
     hpp = open(os.path.join(FW, "scan_path_fw.hpp")).read()
     for name, pid in S.FW_PATH_IDS.items():                          # same id numbering
         assert re.search(rf"SP_{name.upper()}\s*=\s*{pid}\b", hpp), name

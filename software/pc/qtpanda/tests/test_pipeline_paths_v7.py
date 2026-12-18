@@ -8,7 +8,9 @@ import time
 import tracemalloc
 
 import numpy as np
-import pytest
+
+import plain_pytest
+from plain_pytest import pytest
 
 import frame_logger
 import reconstruct as R
@@ -63,16 +65,22 @@ def _raster_xhatch_lines(bins=16, frames=4, seq0=0, tick0=1000, spp=3):
                                          ("spokes", {"spokes": 16, "stride": 5}), ("rose", {"loops": 8})])
 def test_bin_map_equals_full_tick_map(name, params):
     spec = S.Spec(spp=7, bins=24, segments=24, scan_size=40000, xo=123, yo=-77)
-    for rot in (0.0, 30.0):
-        blk = S.make_block(name, params, spec, rotation_deg=rot, sequence="crosshatch")
+    for rot, sv in ((0.0, 1), (30.0, 1), (30.0, 2)):        # sv 2: FW 5.8 transpose-then-rotate
+        blk = S.make_block(name, params, spec, rotation_deg=rot, sequence="crosshatch",
+                           sequence_version=sv)
         for fr in (0, 1):
             n, x, y = S.frame_ticks(blk, fr)
             shp = (spec.segments, spec.bins, spec.spp)
             for workers, chunk in ((1, 50), (4, 1000), (None, S.MAP_CHUNK_TICKS)):
-                m = S.reconstruct(blk, fr, sums=S.bin_sums(blk, workers, chunk))
+                sums = S.bin_sums(blk, workers, chunk)
+                if sv == 2:
+                    sums = {0: sums, 1: S.bin_sums(blk, workers, chunk, 1)}
+                m = S.reconstruct(blk, fr, sums=sums)
                 assert np.array_equal(m["x"], x.reshape(shp).mean(-1))
                 assert np.array_equal(m["y"], y.reshape(shp).mean(-1))
                 assert np.array_equal(m["tick0"], n.reshape(shp)[..., 0])
+                pm = R.path_map(blk, fr % 2 == 1)               # replay / LiveGrid map
+                assert np.array_equal(pm["x"], m["x"]) and np.array_equal(pm["y"], m["y"])
 
 
 def test_51M_tick_frame_builds_fast_in_bounded_memory():
@@ -134,6 +142,7 @@ def test_livegrid_explicit_frame_and_flags_beat_a_bad_line_number():
 
 
 # ------------------------------------------------------------------ A10: cross-hatch raster
+@pytest.mark.usefixtures("xodd_transpose")
 def test_crosshatch_raster_live_and_replay_place_transposed_frames(tmp_path):
     lines = _raster_xhatch_lines()
     fp = str(tmp_path / "scan_x.frames")
@@ -191,6 +200,7 @@ def test_row_align_is_nan_aware_like_live():
     np.testing.assert_array_equal(R.display(b, "z_trace", opts), R.row_align(b, "Median"))
 
 
+@pytest.mark.usefixtures("xodd_transpose")
 def test_row_align_follows_the_scan_lines_of_a_transposed_frame():
     """Oct 29 audit: a cross-hatch odd frame in physical axes has its scan lines as columns, so
     line offsets are per column; aligning rows left them in and flattened real structure."""
@@ -264,6 +274,7 @@ def test_v2_raster_index_crc_flags_and_tick_count_labels(tmp_path):
     lines[3]["status"] = 2; lines[3]["line"] = 0; lines[3]["z"] = np.full(16, 10 ** 6, np.int32)
     lines[5]["status"] = 1                            # torn: kept, flagged
     lines[6]["flags"] |= R.FLAG_SLEW
+    lines[4]["flags"] |= R.FLAG_CLAMPED               # FW 5.8: X/Y DAC clamped on this line
     for r in lines[16:24]:                            # frame 1 up sweep: half the ticks lost
         r["n_lost"] = np.full(16, 4); r["n_valid"] = np.full(16, 4)
     fp = str(tmp_path / "scan_q.frames")
@@ -274,6 +285,7 @@ def test_v2_raster_index_crc_flags_and_tick_count_labels(tmp_path):
     s0, s2 = idx["sweeps"][0], idx["sweeps"][2]
     assert len(idx["sweeps"]) == 4 and s0["lines"] == 7 and s0["n_crc_bad"] == 1
     assert s0["n_torn"] == 1 and s0["slewed_lines"] == [6] and s0["dropped"] == 0
+    assert s0["clamped_lines"] == [4] and s0["n_clamped"] == 1 and s2["n_clamped"] == 0
     assert s0["shares_from"] == "v2 tick counts" and s0["no_current"] == 0.0
     assert s2["no_current"] == pytest.approx(0.5) and s2["transposed"]
     run = R.Run(fp, R.RunOptions(peaks_bright=False))
@@ -368,3 +380,68 @@ def test_legacy_overlap_matches_brute_force(tmp_path):
     for s in idx["sweeps"]:
         assert s["legacy"] == [l["i"] for l in legacy if l["first_record"] <= s["last_record"]
                                and l["last_record"] >= s["first_record"]]
+
+
+# ------------------------------------------------------------------ FW 5.8: flags 0x10 / 0x08, sequence version
+def test_line_flags_count_clamped_and_slewed_lines_per_sweep():
+    """sweep_index: 'G' flag 0x10 (X/Y DAC clamped, FW 5.8) counted per sweep like 0x08."""
+    flags = [0, R.FLAG_CLAMPED, R.FLAG_SLEW | R.FLAG_CLAMPED, 0, R.FLAG_CLAMPED, 0]
+    v2 = [{"flags": f, "seq": k, "torn": False} for k, f in enumerate(flags)]
+    sweeps = [{"first_record": 0, "last_record": 2}, {"first_record": 3, "last_record": 5}]
+    SI._line_flags(sweeps, v2, skip={4}, lrpt=1)              # record 4 CRC-bad: never counted
+    assert sweeps[0]["clamped_lines"] == [1, 2] and sweeps[0]["n_clamped"] == 2
+    assert sweeps[0]["slewed_lines"] == [2] and sweeps[0]["n_slewed"] == 1
+    assert sweeps[1]["clamped_lines"] == [] and sweeps[1]["n_clamped"] == 0
+    assert R.FLAG_CLAMPED == 0x10 and R.FLAG_SLEW == 0x08
+
+
+def test_resolve_path_sequence_version_follows_the_firmware():
+    """FW 5.8 (XORD) transposes before rotating: the recorded VERS decides the sequence version
+    when fw_settings rebuild the sequence (and over a block that says otherwise); without a
+    usable VERS the block's own version stands (missing = 1: every FW 5.7 sidecar)."""
+    spec = S.Spec(spp=4, bins=32, segments=32)
+    fw = {"spp": 4, "ppl": 32, "lrpt": 1, "seq": 1, "rot_cos_q15": 28378, "rot_sin_q15": 16384}
+    v58 = "QTPANDA-FW 5.8 BUILD:2026-11-05_14:03:59 CAPS:RUN,SPTH,XORD"
+    for firmware, block_v, want in ((v58, 1, 2), (v58, 2, 2), ("QTPANDA-FW 5.7 CAPS:RUN,SPTH", 1, 1),
+                                    ("QTPANDA-FW 5.7 CAPS:RUN,SPTH", 2, 1), (None, 2, 2), (None, 1, 1)):
+        blk = S.make_block("spiral_fermat", {"turns": 8}, spec, sequence="crosshatch",
+                           sequence_version=block_v)
+        side = {"scan_path": blk, "fw_settings": fw}
+        if firmware:
+            side["firmware"] = firmware
+        got, info = R.resolve_path(side)
+        assert got["sequence"] == {"id": "crosshatch", "version": want}, (firmware, block_v)
+        assert ("sequence_version_from_fw" in info) == (want != block_v)
+        assert (got["transform"]["cos_q15"], got["transform"]["sin_q15"]) == (28378, 16384)
+    # no fw_settings at all: the VERS still decides; a legacy block without a version is 1
+    legacy = S.make_block("rose", {"loops": 4}, spec, rotation_deg=30.0, sequence="crosshatch")
+    legacy["sequence"].pop("version")
+    got, _ = R.resolve_path({"scan_path": legacy})
+    assert S.sequence_version(got) == 1
+    got, _ = R.resolve_path({"scan_path": legacy, "firmware": v58})
+    assert got["sequence"]["version"] == 2
+
+
+def test_path_map_caches_v2_odd_sums_apart_and_ignores_parity_without_crosshatch():
+    spec = S.Spec(spp=5, bins=16, segments=16, scan_size=40000, xo=-300, yo=500)
+    shp = (spec.segments, spec.bins, spec.spp)
+    b2 = S.make_block("spokes", {"spokes": 8, "stride": 3}, spec, rotation_deg=-20.0,
+                      sequence="crosshatch", sequence_version=2)
+    b1 = dict(b2, sequence={"id": "crosshatch", "version": 1})
+    for blk in (b2, b1):
+        for fr in (0, 1):
+            _, x, y = S.frame_ticks(blk, fr)
+            m = R.path_map(blk, fr == 1)
+            assert np.array_equal(m["x"], x.reshape(shp).mean(-1)), (blk["sequence"], fr)
+            assert np.array_equal(m["y"], y.reshape(shp).mean(-1)), (blk["sequence"], fr)
+    # frame-0 sums are shared by both versions; v2's odd sums are their own cache entry
+    assert R.path_sums(b1) is R.path_sums(b2) is R.path_sums(b2, False)
+    assert R.path_sums(b2, True) is not R.path_sums(b2) and R.path_sums(b1, True) is R.path_sums(b1)
+    # no cross-hatch: no transposed frames, so swapped=True never costs a second tick pass
+    none = S.make_block("spokes", {"spokes": 8, "stride": 3}, spec, rotation_deg=-20.0,
+                        sequence_version=2)
+    assert R.path_sums(none, True) is R.path_sums(none)
+
+
+if __name__ == "__main__":
+    plain_pytest.run(globals())

@@ -35,7 +35,11 @@ for day in sys.argv[1:] or ["2026-Oct-22", "2026-Oct-29"]:
         idx = json.load(open(ip))                  # read-only: never rebuilt here
         st = idx.get("settings") or {}
         fw = idx.get("fw_settings") or {}
-        if fw.get("rot_sin_q15") or not st.get("cc_engaged"):
+        # rotated scans are skipped: their slopes are in scan axes.  Test the full rotation, not
+        # sin alone (audit 2026-11-05: a 180-degree scan has sin 0 and was included unrotated,
+        # its slope sign flipped)
+        if ((fw.get("rot_cos_q15", 32768), fw.get("rot_sin_q15", 0)) != (32768, 0)
+                or not st.get("cc_engaged")):
             continue
         size = st.get("scan_size_nm")
         recs, _ = sweep_index.load_records(fp)

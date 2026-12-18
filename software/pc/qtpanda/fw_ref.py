@@ -1,6 +1,7 @@
-"""fw_ref — line-for-line Python port of the FW 5.7 scan ISR integration (audit F2).
+"""fw_ref — line-for-line Python port of the FW 5.7 / 5.8 scan ISR integration (audit F2).
 
-What it ports from stm_firmware.hpp (FW 5.7), statement by statement:
+What it ports from stm_firmware.hpp (FW 5.8 by default; fw="5.7" for the older build), statement
+by statement:
   * start_continuous_scan(): resetScanCounters, preparePath, the A6 ramp from the present DAC
     position to scanStartPos() at rampSpeed(), scanning starting on the tick the ramp arrives;
   * controlTick() step 1: the raster's rational stepping (FW 5.6 code) with the transform for
@@ -13,10 +14,16 @@ What it ports from stm_firmware.hpp (FW 5.7), statement by statement:
     new steps, remainders reset, counters kept; a running non-raster path keeps going on the same
     geometry and stops in place on a changed one (audit A3);
   * the line header flags (0x01 transposed frame, 0x02 line repeat, 0x04 rotated, 0x08 offset
-    slewed during the line);
+    slewed during the line; FW 5.8: 0x08 also for an immediate offset jump while scanning
+    (RAMP 0), 0x10 an X or Y DAC output clamped on a scan tick of the line);
   * setOffset() (XOFS/YOFS) and controlTick() step 0, the offset slew (F5): while scanning the
     applied offset moves toward the commanded one by at most slewV = rampSpeed() per axis per
     tick; during the start ramp the ramp target moves with it; idle or RAMP 0 applies it at once.
+The transform order (cross-hatch transpose before or after the rotation) is the block's sequence
+version (scan_paths.swap_first: 2 = FW 5.8), the same rule scan_paths.ticks() follows.
+The DAC clamp (flag 0x10) is judged on x_pos >> 4 like the DAC readback below: the firmware
+clamps its sigma-delta output, whose dither can also clamp within 15 position units of the edge
+(not modelled; scan_panel keeps scans clear of that band).
 Positions are linear in the offset (sp_path and sp_transform add it after integer maths on the
 offset-free part), so the port computes them at the block's offset and adds the applied offset's
 difference: exact, and the chunk cache stays valid while the offset slews.
@@ -57,9 +64,17 @@ def os_set(s, axis, v, scanning, ramp_enabled, ramp_active, ramp_then_scan):
     return xo, yo, xc, yc, tx, ty
 
 
+DAC_MIN, DAC_MAX = -32768, 32767                     # MIN/MAX_DAC_OUT (x_pos >> 4)
+
+
 class FirmwareRef57:
-    def __init__(self, spec, block=None, ramp=True, dac_x=32768, dac_y=32768, tick0=0):
+    """fw: "5.8" (default, today's firmware) or "5.7" (no 0x10 flag, no 0x08 on an offset
+    jump).  The class keeps its name: it is the port of the FW 5.7 integration and its 5.8
+    additions."""
+
+    def __init__(self, spec, block=None, ramp=True, dac_x=32768, dac_y=32768, tick0=0, fw="5.8"):
         self.spec = spec
+        self.fw58 = fw != "5.7"
         self.ramp_enabled = ramp
         self.tickCount = tick0
         self.stm_dac_x, self.stm_dac_y = dac_x, dac_y
@@ -70,6 +85,7 @@ class FirmwareRef57:
         self.xo, self.yo = spec.xo, spec.yo              # applied offset
         self.xoCmd, self.yoCmd = spec.xo, spec.yo        # commanded (XOFS/YOFS)
         self.lineSlew = False
+        self.lineClamp = False                           # FW 5.8: flag 0x10
         self._set_block(block or S.default_block(spec))
 
     def _set_block(self, block):
@@ -78,6 +94,7 @@ class FirmwareRef57:
         tr = block.get("transform") or {}
         self.cos_s = (int(tr.get("cos_q15", S.Q15)), int(tr.get("sin_q15", 0)))
         self.crosshatch = (block.get("sequence") or {}).get("id") == "crosshatch"
+        self.swap_first = S.swap_first(block)            # sequence version 2 = FW 5.8 order
         self._chunk = None                               # (frame, first pathTick, x, y)
 
     def update_geometry(self, spec, block=None):
@@ -108,21 +125,26 @@ class FirmwareRef57:
 
     # ---------------------------------------------------------------- XOFS / YOFS
     def set_offset(self, xo=None, yo=None):
-        """setOffset(): XOFS (xo) and/or YOFS (yo), each applied like the firmware's own call."""
+        """setOffset(): XOFS (xo) and/or YOFS (yo), each applied like the firmware's own call.
+        FW 5.8: an immediate jump of the applied offset while scanning (RAMP 0) flags the line
+        in progress 0x08."""
         for axis, v in ((0, xo), (1, yo)):
             if v is None:
                 continue
             st = (self.xo, self.yo, self.xoCmd, self.yoCmd,
                   getattr(self, "rampTx", 0), getattr(self, "rampTy", 0))
-            (self.xo, self.yo, self.xoCmd, self.yoCmd, self.rampTx, self.rampTy) = os_set(
-                st, axis, v, self.scanning, self.ramp_enabled, self.rampActive, self.rampThenScan)
+            new = os_set(st, axis, v, self.scanning, self.ramp_enabled, self.rampActive,
+                         self.rampThenScan)
+            if self.fw58 and self.scanning and new[:2] != (self.xo, self.yo):
+                self.lineSlew = True
+            (self.xo, self.yo, self.xoCmd, self.yoCmd, self.rampTx, self.rampTy) = new
 
     def _transform_active(self, frame):
         return self.cos_s != (S.Q15, 0) or (self.crosshatch and frame & 1)
 
     def _transform(self, x, y, frame):
         blk = {"sequence": {"id": "crosshatch" if self.crosshatch else "none"}}
-        tx, ty = S.transform(x, y, self.spec, self.cos_s, S.frame_swap(blk, frame))
+        tx, ty = S.transform(x, y, self.spec, self.cos_s, S.frame_swap(blk, frame), self.swap_first)
         return int(tx), int(ty)
 
     # ---------------------------------------------------------------- RUN / HALT
@@ -148,6 +170,7 @@ class FirmwareRef57:
         self.scanning = self.rampActive = self.rampThenScan = False
         self.xo, self.yo = self.xoCmd, self.yoCmd
         self.lineSlew = False
+        self.lineClamp = False
         self._steps()
         self.xCount = self.yCount = -LIMIT
         self.xDir = self.yDir = 1
@@ -255,6 +278,10 @@ class FirmwareRef57:
                 self.x_pos, self.y_pos = self._transform(self.x_pos, self.y_pos, frameOfTick)
             self.x_pos += dxo
             self.y_pos += dyo
+        # step 5 (FW 5.8): an X or Y DAC output clamped on this scan tick flags the line 0x10
+        if self.fw58 and not (DAC_MIN <= self.x_pos >> 4 <= DAC_MAX
+                              and DAC_MIN <= self.y_pos >> 4 <= DAC_MAX):
+            self.lineClamp = True
         # step 6: counters
         if self.sampleCounter == 0 and self.pixelCounter == 0 and self.linePassCounter == 0:
             self.lineTick0 = self.tickCount
@@ -277,8 +304,10 @@ class FirmwareRef57:
                                        "swap": swap,
                                        "flags": (0x01 if swap else 0) | (0x02 if sp.line_repeat > 1 else 0)
                                                 | (0x04 if self.cos_s != (S.Q15, 0) else 0)
-                                                | (0x08 if self.lineSlew else 0)})
+                                                | (0x08 if self.lineSlew else 0)
+                                                | (0x10 if self.lineClamp else 0)})
                     self.lineSlew = False
+                    self.lineClamp = False
                     self.lineSeq += 1
                     self.lineCounter += 1
                     if self.lineCounter >= sp.bins:

@@ -30,8 +30,19 @@ def test_default_is_todays_raster_and_experimental_needs_spth(panel):
     assert not panel.sb_rot.isEnabled()
 
 
-def test_spth_enables_paths_and_blocks_round_trip(panel):
+def test_rotated_crosshatch_needs_xord(panel):
+    """FW 5.8+ transposes cross-hatch odd frames before rotating (cap XORD); without it the
+    panel refuses rotation + cross-hatch (the order would differ from the reconstruction)."""
     panel.set_capabilities({"RUN", "SPTH"})
+    panel.set_path("spiral_fermat", {"turns": 128, "direction": "out-in", "sense": -1},
+                   rotation_deg=15.0, sequence="crosshatch")
+    assert panel.problem(SPEC) == "rotation with cross-hatch needs FW 5.8 (XORD)"
+
+
+def test_spth_enables_paths_and_blocks_round_trip(panel):
+    # Updated 2026-12-17: FW 5.8+ reports XORD; without it rotation + cross-hatch is refused
+    # (test_rotated_crosshatch_needs_xord).  The test predated that gate.
+    panel.set_capabilities({"RUN", "SPTH", "XORD"})
     model = panel.cmb.model()
     assert all(model.item(i).isEnabled() for i in range(model.rowCount() - 1))   # custom stays off
     panel.set_path("spiral_fermat", {"turns": 128, "direction": "out-in", "sense": -1},

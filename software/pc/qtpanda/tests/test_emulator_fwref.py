@@ -5,7 +5,9 @@ import struct
 import time
 
 import numpy as np
-import pytest
+
+import plain_pytest
+from plain_pytest import pytest
 
 import fw_ref
 import scan_paths as S
@@ -63,6 +65,8 @@ def _ref_headers(emu, n_lines):
     (("SROT 28378 16384",), (32768, 32768)),                       # rotated 30 deg: flag 0x04
     (("SSEQ 1",), (32768, 32768)),                                 # cross-hatch: odd frames 0x01
     (("SPTH 2 4 2 1 0",), (32768, 32768)),                         # Fermat spiral, out-in
+    (("SROT 28378 16384", "SSEQ 1"), (32768, 32768)),              # FW 5.8: rotated cross-hatch
+    (("SCSZ 200000", "YOFS 470000"), (32768, 32768)),              # FW 5.8: Y clamps: flag 0x10
 ])
 def test_v_headers_equal_the_firmware_port(extra, dac):
     n, n_lines = 8, 20                      # 2.5 frames: frame ends and cross-hatch swaps
@@ -79,6 +83,9 @@ def test_v_headers_equal_the_firmware_port(extra, dac):
                (w["line"], w["tick"], w["seq"], w["frame"], w["flags"]), (g, w)
     if dac != (32768, 32768):               # the ramp delays the first line (A6)
         assert want[0]["tick"] - emu._run_tick > 1000
+    if "YOFS 470000" in extra:              # the case reaches the DAC limit on some lines only
+        clamped = [bool(g["flags"] & 0x10) for g in got]
+        assert any(clamped) and not all(clamped)
 
 
 def test_pixels_sample_the_surface_where_the_tip_is():
@@ -127,3 +134,50 @@ def test_halt_leaves_x_y_where_the_scan_was():
     time.sleep(0.2)
     assert (emu._dac_x, emu._dac_y) == at_halt
     emu.close()
+
+
+# ------------------------------------------------------------------ FW 5.8 vs 5.7 emulation
+def _pdmp(emu, n, frame):
+    text = _cmd(emu, f"PDMP {n} {frame}", 0.1).decode("ascii", "replace")
+    rows = [l.split() for l in text.split("\n") if l.startswith("PDMP ") and l.split()[1].isdigit()]
+    return np.array([[int(r[1]), int(r[2]), int(r[3])] for r in rows])
+
+
+@pytest.mark.parametrize("fw", ["5.8", "5.7"])
+def test_emulator_runs_the_transform_order_of_its_firmware(fw):
+    """The default emulator is FW 5.8: VERS with a BUILD stamp before CAPS and XORD, blocks of
+    sequence version 2, PDMP in the transpose-then-rotate order.  fw="5.7" keeps FW 5.7."""
+    emu = E.EmulatedSerial(timeout=0.05, fw=fw)
+    vers = _cmd(emu, "VERS").decode("ascii").strip()
+    for c in ("SETD 10", "IPLN 16", "LRAT 10000", "SCSZ 50000", "SPTH 0 0 0 0 0",
+              "SROT 28378 16384", "SSEQ 1"):
+        _cmd(emu, c)
+    got = _pdmp(emu, 600, 1)
+    blk = emu._path_block()
+    emu.close()
+    sv = 2 if fw == "5.8" else 1
+    caps = [c.strip() for c in vers.split("CAPS:", 1)[1].split(",")]
+    assert vers.startswith(f"QTPANDA-FW {fw} ") and ("XORD" in caps) == (fw == "5.8")
+    assert ("BUILD:" in vers.split("CAPS:")[0]) == (fw == "5.8")
+    assert S.firmware_sequence_version(vers) == sv
+    assert blk["sequence"] == {"id": "crosshatch", "version": sv}
+    assert len(got) == 600
+    x, y = S.ticks(blk, got[:, 0], 1)
+    np.testing.assert_array_equal(got[:, 1], x)
+    np.testing.assert_array_equal(got[:, 2], y)
+    ox, _ = S.ticks(dict(blk, sequence={"id": "crosshatch", "version": 3 - sv}), got[:, 0], 1)
+    assert not np.array_equal(got[:, 1], ox)                   # the orders really differ here
+
+
+def test_fw57_emulator_never_flags_clamped_lines():
+    n, n_lines = 8, 12
+    emu = E.EmulatedSerial(timeout=0.05, fw="5.7")
+    raw = _run(emu, n_lines, n, ("SCSZ 200000", "YOFS 470000"))
+    emu.write(b"HALT")
+    emu.close()
+    got = _v_frames(raw, n)[:n_lines]
+    assert len(got) == n_lines and not any(g["flags"] & 0x10 for g in got)
+
+
+if __name__ == "__main__":
+    plain_pytest.run(globals())

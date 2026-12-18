@@ -43,7 +43,10 @@ LOG_K = (2 ** 19 - 1) / math.log(2 ** 15 + 1)      # firmware logTable scale (lo
 FLAG_TRANSPOSED = 0x01     # cross-hatch odd frame: fast axis is Y (the line is an image column)
 FLAG_LINE_REPEAT = 0x02    # LRPT > 1: z/err = mean of the passes, v2 sums = final pass only
 FLAG_ROTATED = 0x04        # SROT rotation active (the image stays in scan-frame axes)
-FLAG_SLEW = 0x08           # the offset slewed during this line (tip moved by more than the scan)
+FLAG_SLEW = 0x08           # the offset slewed during this line (tip moved by more than the scan);
+                           #   FW 5.8: also an immediate offset jump while scanning (RAMP 0)
+FLAG_CLAMPED = 0x10        # FW 5.8: an X or Y DAC output was clamped (position left the DAC range)
+FLAG_MOTOR = 0x20          # FW 5.9: the stepper took a step during this line (motor queue)
 STATUS_TORN = 0x01         # a later line overwrote this one while it was sent: usable, flagged
 STATUS_CRC_BAD = 0x02      # CRC failed: never displayed or used (kept in the file)
 
@@ -88,6 +91,93 @@ def slip_correct(stamps, bins):
     return out, info
 
 
+# ----------------------------------------------------------------------------- cross-hatch odd frames
+# D76 (operator, 2026-11-12): the PC renders cross-hatch frames the same, whatever the parity.  How
+# an odd (flag 0x01) frame's fold image F (rows = its slow index, columns = its fast index) is
+# placed in the physical image:
+# The eight placements are the square's symmetries, named relative to the image as acquired (F,
+# rows = lines in acquisition order, row 0 at the top), turned clockwise on screen, "m" = then
+# mirrored left-right (operator 2026-11-12: all four turns, each with and without the mirror, to
+# see which is most repeatable).
+#   r0   P = F                   as acquired                    r0m   P = F[:, ::-1]   = D76 "turn"
+#   r90  P = rot90 cw            lines become columns           r90m  P = F.T          = "transpose"
+#   r180 P = F[::-1, ::-1]       = D76 "turn + mirror"          r180m P = F[::-1, :]
+#   r270 P = rot90 ccw           lines become columns           r270m P = F[::-1, ::-1].T
+# r90m is the commanded geometry (the firmware swaps X/Y: A10); on the 2026-11-12 bench data it did
+# NOT match the X-fast frames.  r0m and r180 matched them at r = 0.85-0.87 (error trace, frames
+# 4-8; that structure is nearly one-dimensional, so the two tie).  DEFAULT r0m (D76).
+XHATCH_ODD_MODES = ("r0", "r90", "r180", "r270", "r0m", "r90m", "r180m", "r270m")
+XHATCH_ODD_ALIASES = {"turn": "r0m", "turn_mirror": "r180", "original": "r0", "transpose": "r90m"}
+XHATCH_ODD_LABELS = {
+    "r0": "0° (as acquired) = 180° + mirror + Y flip", "r90": "90°", "r180": "180° (= flip L-R + flip U-D)",
+    "r270": "270°", "r0m": "0° + mirror (= flip L-R; D76 turn)",
+    "r90m": "90° + mirror (transpose, as commanded)", "r180m": "180° + mirror (= flip U-D)",
+    "r270m": "270° + mirror"}
+XHATCH_ODD = {"mode": "r0m", "verified": False,
+              "basis": "2026-11-12 cross-hatch error trace, tests/_tmp/xhatch_1112 (D76)"}
+
+# per mode: (array transform, inverse, odd line lands in a "row" or "col", index flipped (H-1-k),
+# values reversed) -- the line placement is exactly the array transform (tests check both)
+_ODD = {
+    "r0":    (lambda F: F,                        "r0",    "row", False, False),
+    "r0m":   (lambda F: F[:, ::-1],               "r0m",   "row", False, True),
+    "r180":  (lambda F: F[::-1, ::-1],            "r180",  "row", True,  True),
+    "r180m": (lambda F: F[::-1, :],               "r180m", "row", True,  False),
+    "r90":   (lambda F: np.rot90(F, -1),          "r270",  "col", True,  False),
+    "r90m":  (lambda F: F.T,                      "r90m",  "col", False, False),
+    "r270":  (lambda F: np.rot90(F, 1),           "r90",   "col", False, True),
+    "r270m": (lambda F: F[::-1, ::-1].T,          "r270m", "col", True,  True),
+}
+# physical shift (dx cols, dy rows) -> the same shift in the frame's own axes (fast dc, slow dr)
+_ODD_SHIFT = {
+    "r0": lambda x, y: (x, y), "r0m": lambda x, y: (-x, y), "r180": lambda x, y: (-x, -y),
+    "r180m": lambda x, y: (x, -y), "r90m": lambda x, y: (y, x), "r90": lambda x, y: (y, -x),
+    "r270": lambda x, y: (-y, x), "r270m": lambda x, y: (-y, -x)}
+
+
+def _odd_mode(mode=None):
+    m = mode or XHATCH_ODD["mode"]
+    m = XHATCH_ODD_ALIASES.get(m, m)
+    if m not in XHATCH_ODD_MODES:
+        raise ValueError(f"cross-hatch odd mode must be one of {XHATCH_ODD_MODES}")
+    return m
+
+
+def set_xhatch_odd_mode(mode):
+    XHATCH_ODD["mode"] = _odd_mode(mode)
+
+
+def odd_to_physical(F, mode=None):
+    """Fold image of a cross-hatch odd frame -> its physical image (D76)."""
+    return np.ascontiguousarray(_ODD[_odd_mode(mode)][0](np.asarray(F)))
+
+
+def odd_from_physical(P, mode=None):
+    """Inverse of odd_to_physical."""
+    return odd_to_physical(P, _ODD[_odd_mode(mode)][1])
+
+
+def odd_placement(mode=None):
+    """(axis "row"|"col", index flipped, values reversed) of one odd line in the physical image."""
+    return _ODD[_odd_mode(mode)][2:]
+
+
+def odd_lines_are_columns(mode=None):
+    """True when an odd frame's scan lines are image columns (the 90 / 270 placements)."""
+    return odd_placement(mode)[0] == "col"
+
+
+def odd_shift_to_frame(dx, dy, mode=None):
+    """A shift measured in the physical image of an odd frame (columns dx, rows dy) -> the same
+    shift in that frame's own fast/slow axes, where the up/down calibration acts."""
+    return _ODD_SHIFT[_odd_mode(mode)](dx, dy)
+
+
+def odd_describe(mode=None):
+    return ("odd frame " + XHATCH_ODD_LABELS[_odd_mode(mode)]
+            + ("" if XHATCH_ODD["verified"] else ", unverified"))
+
+
 # ----------------------------------------------------------------------------- display transforms
 ROW_ALIGN_METHODS = ("Median of diffs", "Median", "Poly deg 5")
 
@@ -121,10 +211,29 @@ def row_align(arr, method):
 def align_lines(arr, method, transposed=False):
     """row_align along the scan lines: image rows, or columns for a cross-hatch odd frame shown in
     physical axes (A10), whose scan lines are columns.  Aligning rows there removed structure
-    across the lines instead of the line offsets (Oct 29 audit)."""
-    if not transposed:
+    across the lines instead of the line offsets (Oct 29 audit).  D76: transposed = a cross-hatch
+    odd frame; its lines are columns only in the "transpose" placement."""
+    if not transposed or not odd_lines_are_columns():
         return row_align(arr, method)
     return np.ascontiguousarray(row_align(np.asarray(arr).T, method).T)
+
+
+def align_lines_mixed(arr, method, pix_t):
+    """row_align of a live buffer that holds pixels of BOTH cross-hatch parities (D75): each
+    pixel is levelled along the scan line that wrote it, X-fast pixels along their row, Y-fast
+    pixels (pix_t True) along their column, over the part of that line still on screen.
+    align_lines levelled the whole buffer along the parity being painted, so the previous
+    frame's line offsets showed as stripes at 90 degrees (bench 2026-11-12).  One parity only
+    -> exactly align_lines."""
+    pix_t = np.asarray(pix_t, bool)
+    if not pix_t.any():
+        return align_lines(arr, method, False)
+    if pix_t.all():
+        return align_lines(arr, method, True)
+    a = np.asarray(arr, np.float32)
+    xs = row_align(np.where(pix_t, np.nan, a), method)
+    ys = np.ascontiguousarray(row_align(np.where(pix_t, a, np.nan).T, method).T)
+    return np.where(pix_t, ys, xs).astype(np.float32)
 
 
 def _row_align_nan(a, method):
@@ -230,7 +339,11 @@ class LiveFold:
     add_line(..., flags=hdr_flags) places such a line in column `row` (the fold and the up/down
     calibration are applied in the frame's own fast/slow axes first, then transposed), which is
     exactly the transpose replay applies to a transposed sweep.  Needs a square fold (H == half,
-    always true for the firmware raster: H = half = bins / 2); otherwise the line is not painted."""
+    always true for the firmware raster: H = half = bins / 2); otherwise the line is not painted.
+
+    D76: the odd-frame placement is odd_to_physical (XHATCH_ODD["mode"]), the same function
+    replay uses.  "transpose" paints the line as column `row` (above); "turn" paints it as row
+    `row` with the fast axis reversed, "turn_mirror" as row H-1-row reversed."""
 
     def __init__(self, H, half, drift_dx=0, drift_dy=0):
         self.H, self.half = int(H), int(half)
@@ -242,7 +355,12 @@ class LiveFold:
         self.paint_seq = np.zeros(self.H, np.int64)
         self.paint_counter = 0
         self.last_raw_row = -1
-        self.transposed = False                  # orientation of the last line added
+        self.transposed = False                  # parity of the last line added (odd frame)
+        # per pixel: written by a line that runs along a COLUMN (an odd frame placed by the plain
+        # transpose).  A cross-hatch buffer then holds both line directions while a frame paints
+        # over the last one; display levels each pixel along its own scan line
+        # (align_lines_mixed, D75).  With the D76 turn every line is a row and this stays False.
+        self.pix_t = np.zeros(shape, bool)
 
     def peek(self, line_number):
         """The sweep-boundary events this line WOULD trigger, without changing state (the live
@@ -254,7 +372,8 @@ class LiveFold:
     def add_line(self, line_number, z_arr, err_arr, flags=0):
         """Returns dict(raw, row, wrapped, half_done, painted, transposed) — the events LiveRaster
         reacts to.  flags: the 'V' line header flags (0 for 'L' lines); bit0 = transposed frame,
-        then `row` is the image COLUMN the line was written to."""
+        then `row` is where odd_to_physical puts it: the image COLUMN for "transpose", the
+        image row for the D76 turn modes."""
         H = self.H
         raw = line_number % (2 * H)
         wrapped = raw < self.last_raw_row
@@ -266,7 +385,7 @@ class LiveFold:
               "transposed": transposed}
         row = fold_row(raw, H)
         half = self.half
-        if len(z_arr) < 2 * half or (transposed and H != half):
+        if len(z_arr) < 2 * half or (transposed and H != half and odd_lines_are_columns()):
             return ev
         zt, zr = split_line(z_arr, half)
         et, er = split_line(err_arr, half)
@@ -278,14 +397,23 @@ class LiveFold:
                 zt, zr, et, er = (shift_cols(np.asarray(v, np.float32), self.drift_dx)
                                   for v in (zt, zr, et, er))
         self.paint_counter += 1
-        if transposed:                           # the line is column `row` of the image
+        axis = "row"
+        if transposed:                           # D76: odd_placement = odd_to_physical per line
+            axis, flip, rev = odd_placement()
+            if flip:
+                row = H - 1 - row
+            if rev:
+                zt, zr, et, er = (np.asarray(v)[::-1] for v in (zt, zr, et, er))
+        if axis == "col":                        # the line is column `row` of the image
             self.z_trace[:, row] = zt.astype(np.float32); self.z_retrace[:, row] = zr.astype(np.float32)
             self.e_trace[:, row] = et.astype(np.float32); self.e_retrace[:, row] = er.astype(np.float32)
             self.painted[:] = True               # every row now holds a fresh pixel
             self.paint_seq[:] = self.paint_counter
+            self.pix_t[:, row] = True
         else:
             self.z_trace[row, :] = zt.astype(np.float32); self.z_retrace[row, :] = zr.astype(np.float32)
             self.e_trace[row, :] = et.astype(np.float32); self.e_retrace[row, :] = er.astype(np.float32)
+            self.pix_t[row, :] = False
             self.painted[row] = True
             self.paint_seq[row] = self.paint_counter
         ev.update(row=row, painted=True)
@@ -296,6 +424,7 @@ class LiveFold:
             b[:] = 0
         self.painted[:] = False
         self.paint_seq[:] = 0
+        self.pix_t[:] = False
 
 
 # ----------------------------------------------------------------------------- recordings
@@ -604,7 +733,7 @@ def sweep_image(records, sweep, H, half, channel="z_trace", lines=None, skip=Non
     its frame).  skip: CRC-bad records, never drawn.
 
     A transposed sweep (cross-hatch odd frame, sweep["transposed"], A10) is returned in
-    physical axes (rows = Y): the fold image transposed.  transpose=False keeps the fold axes
+    physical axes: odd_to_physical of the fold image (D76).  transpose=False keeps the fold axes
     (rows = slow axis, as the tilt measurement needs)."""
     img = np.full((H, half), np.nan, np.float32)
     src_z = channel.startswith("z")
@@ -629,8 +758,8 @@ def sweep_image(records, sweep, H, half, channel="z_trace", lines=None, skip=Non
         vals = (z if src_z else e)
         tr, rt = split_line(vals, half)
         img[row, :] = rt if retrace else tr
-    if sweep.get("transposed") and transpose is not False and H == half:
-        img = np.ascontiguousarray(img.T)
+    if sweep.get("transposed") and transpose is not False and (H == half or not odd_lines_are_columns()):
+        img = odd_to_physical(img)               # D76: the same placement as LiveFold
     return img
 
 
@@ -746,7 +875,7 @@ def display(img, channel, opts, sweep_dir=None, transposed=False):
     a = np.asarray(img, np.float32)
     if sweep_dir == "down":
         if transposed:
-            a = np.ascontiguousarray(drift_shift(a.T, opts.drift_dx, opts.drift_dy).T)
+            a = odd_to_physical(drift_shift(odd_from_physical(a), opts.drift_dx, opts.drift_dy))
         else:
             a = drift_shift(a, opts.drift_dx, opts.drift_dy)
     if channel.startswith("z"):
@@ -756,13 +885,39 @@ def display(img, channel, opts, sweep_dir=None, transposed=False):
     if opts.plane_level:
         a = plane_level(a)
     if opts.row_align:
-        a = a.T if transposed else a                  # scan lines are columns there (audit)
+        cols = transposed and odd_lines_are_columns()  # scan lines are columns there (audit, D76)
+        a = a.T if cols else a
         ok = np.isfinite(a).any(axis=1)
         if ok.sum() >= 2:
             a = a.copy()
             a[ok] = row_align(a[ok], opts.row_align)
-        a = a.T if transposed else a
+        a = a.T if cols else a
     return np.ascontiguousarray(a, np.float32)
+
+
+def render(img, channel, opts, sweep_dir, orient):
+    """THE display path (D31 + D69): a raw sweep or frame image -> what every screen and visual
+    export (PNG, GIF) shows.  display() in the image's own axes (up/down calibration of down
+    sweeps, value convention, plane level, row alignment), then the observer frame
+    (observer.to_observer: scan rotation undone, cross-hatch order handled, DAC -> observer map).
+    `orient` (observer.Orientation) is required: there is no default orientation."""
+    import observer
+    a = display(img, channel, opts, sweep_dir, orient.transposed)
+    return observer.to_observer(a, orient)
+
+
+def render_raw(img, opts, sweep_dir, orient):
+    """Data exports (TIFF, GSF): the stored values, no display convention, but the same geometry
+    as the screen (up/down calibration of down sweeps, then the observer frame), so an exported
+    file and the screen agree pixel for pixel in position."""
+    import observer
+    a = np.asarray(img, np.float32)
+    if sweep_dir == "down":
+        if orient.transposed:
+            a = odd_to_physical(drift_shift(odd_from_physical(a), opts.drift_dx, opts.drift_dy))
+        else:
+            a = drift_shift(a, opts.drift_dx, opts.drift_dy)
+    return observer.to_observer(a, orient)
 
 
 def provenance(opts, **extra):
@@ -860,35 +1015,56 @@ def resolve_path(sidecar, v2=None, skip=None):
         if frot is not None:
             blk.setdefault("transform", {}).update(cos_q15=frot[0], sin_q15=frot[1])
         if fseq is not None:
-            blk["sequence"] = {"id": "crosshatch" if int(fseq) == 1 else "none", "version": 1}
+            old_v = int((blk.get("sequence") or {}).get("version") or 1)
+            blk["sequence"] = {"id": "crosshatch" if int(fseq) == 1 else "none", "version": old_v}
         if changed:
             info["spec_from_fw"] = changed
+    # Sequence version = the transform order the firmware ran: FW 5.8 (cap XORD) transposes
+    # before rotating (2), older firmware after (1).  The recorded VERS decides when it says;
+    # otherwise the block's own version stands (a missing one is 1: FW 5.7).
+    fsv = scan_paths.firmware_sequence_version(sidecar.get("firmware"))
+    seq = blk.get("sequence")
+    if fsv is not None and isinstance(seq, dict) and int(seq.get("version") or 1) != fsv:
+        info["sequence_version_from_fw"] = [int(seq.get("version") or 1), fsv]
+        blk["sequence"] = dict(seq, version=fsv)
     return blk, info
 
 
 _SUMS_CACHE = {}
 
 
-def path_sums(block):
-    """scan_paths.bin_sums of a block, cached (one computation serves every frame and both
-    cross-hatch parities of a recording; a few blocks are kept)."""
+def path_sums(block, swapped=False):
+    """scan_paths.bin_sums of a block, cached (a few are kept).  The frame-0 sums serve every
+    frame and both cross-hatch parities of a sequence version 1 (FW 5.7) or unrotated recording
+    (path_map transposes them).  swapped=True on a rotated version-2 cross-hatch block (FW 5.8
+    transposes before the rotation's >>15 floor: scan_paths.odd_sums_own) returns the odd
+    frames' own sums, bin_sums(frame=1), cached under their own key; otherwise swapped is
+    ignored and the frame-0 sums are returned."""
     import scan_paths
-    key = json.dumps({k: block.get(k) for k in ("id", "version", "params", "transform", "spec")},
-                     sort_keys=True)
+    odd = bool(swapped) and scan_paths.odd_sums_own(block)
+    keyd = {k: block.get(k) for k in ("id", "version", "params", "transform", "spec")}
+    if odd:
+        keyd["odd_frame"] = "swap_first"
+    key = json.dumps(keyd, sort_keys=True)
     if key not in _SUMS_CACHE:
         if len(_SUMS_CACHE) >= 4:
             _SUMS_CACHE.pop(next(iter(_SUMS_CACHE)))
-        _SUMS_CACHE[key] = scan_paths.bin_sums(block)
+        _SUMS_CACHE[key] = scan_paths.bin_sums(block, frame=1 if odd else 0)
     return _SUMS_CACHE[key]
 
 
 def path_map(block, swapped=False):
     """Per-bin mean commanded position of a frame, (segments, bins) arrays x, y (float64,
     position units), in the frame's orientation: swapped = transposed (cross-hatch odd frame;
-    from the line header flag, or the frame parity of a v1 recording)."""
+    from the line header flag, or the frame parity of a v1 recording).  The transpose order is
+    the block's sequence version (FW 5.7: after the rotation, the frame-0 sums transposed;
+    FW 5.8: before it, the odd frame's own sums when rotated)."""
     import scan_paths
     spec = scan_paths.Spec.from_dict(block["spec"])
-    sx, sy = scan_paths.swap_sums(*path_sums(block), spec, bool(swapped))
+    if bool(swapped) and scan_paths.odd_sums_own(block):
+        sx, sy = path_sums(block, True)
+    else:
+        sx, sy = scan_paths.swap_sums(*path_sums(block), spec, bool(swapped))
     return {"x": sx / float(spec.spp), "y": sy / float(spec.spp), "spec": spec}
 
 
@@ -978,16 +1154,23 @@ class Run:
         return sweep_image(self.records, s, s.get("H", self.idx["image_height"]), self._half(s),
                            channel, self.lines, self.skip, self.frames)
 
+    def orientation(self, i):
+        """observer.Orientation of sweep i (raster: the rotation and cross-hatch order the
+        firmware reported, observer.raster_from_sidecar; the sweep's parity from its flags)."""
+        import observer
+        return observer.raster_from_sidecar(self.sidecar, bool(self.sweeps[i].get("transposed")))
+
     def sweep(self, i, channel="z_trace"):
-        """(displayed image, provenance) of sweep i."""
+        """(displayed image in the observer frame, provenance) of sweep i."""
         s = self.sweeps[i]
-        img = display(self.sweep_raw(i, channel), channel, self.opts, s["dir"],
-                      s.get("transposed", False))
+        orient = self.orientation(i)
+        img = render(self.sweep_raw(i, channel), channel, self.opts, s["dir"], orient)
         return img, provenance(self.opts, source=self.idx.get("source"), sweep=i,
                                channel=channel, line_index=self.line_mode,
                                index_version=self.idx.get("index_version"),
                                firmware=self.sidecar.get("firmware"),
-                               transposed=bool(s.get("transposed")))
+                               transposed=bool(s.get("transposed")),
+                               observer=orient.as_dict())
 
     def frame(self, f, channel="z_trace", npx=None):
         """Non-raster: (gridded displayed image, coverage count, provenance) of frame f (the
@@ -1001,11 +1184,15 @@ class Run:
         lines = self.lines if self.line_mode == "tick" else None
         img, cnt, ext = path_frame_image(self.records, entries, self.block, channel, lines,
                                          self.skip, npx)
-        img = display(img, channel, self.opts)
+        import observer
+        orient = observer.grid()                      # positions: already the DAC frame
+        img = render(img, channel, self.opts, None, orient)
+        cnt = observer.to_observer(cnt, orient)
         return img, cnt, provenance(self.opts, source=self.idx.get("source"), frame=f,
                                     channel=channel, path=self.block.get("id"), npx=npx,
                                     extent_units=ext,
-                                    transposed=any(s.get("transposed") for s in entries))
+                                    transposed=any(s.get("transposed") for s in entries),
+                                    observer=orient.as_dict())
 
 
 class LiveGrid:

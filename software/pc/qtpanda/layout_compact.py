@@ -8,7 +8,7 @@ responsive web grid); a label and the input that follows it stay together as one
 Pixel Res table) are left exactly as designed.  Only layouts are rebuilt; every widget,
 signal and object name stays the same.
 """
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 _INPUTS = (QtWidgets.QAbstractSpinBox, QtWidgets.QLineEdit, QtWidgets.QComboBox)
 
@@ -69,6 +69,69 @@ def _restack(widget, cols, width):
     for c in range(cols):
         grid.setColumnStretch(c, 1)
     return True
+
+
+def _scroll_area(content, horizontal=True):
+    sa = QtWidgets.QScrollArea()
+    sa.setObjectName("scroll_" + (content.objectName() or "page"))
+    sa.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    sa.setWidgetResizable(True)      # content fills the view when it fits, scrolls when not
+    if not horizontal:
+        sa.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    sa._scrolled_page = content      # page_of() unwraps through this
+    return sa
+
+
+def scroll_sidebar(ui):
+    """Put the left sidebar in a vertical scroll area (2026-11-12).  On a screen too short for
+    it, it scrolls instead of squashing rows (the Settle spin boxes were crushed to 7 px).
+    Call after compact_sidebar: the sidebar's width limits move to the scroll area."""
+    left = ui.wgtLeft
+    lay = left.parentWidget().layout()
+    sa = _scroll_area(left, horizontal=False)
+    sa.setSizePolicy(left.sizePolicy())
+    lay.replaceWidget(left, sa)
+    sa.setWidget(left)
+    extra = sa.verticalScrollBar().sizeHint().width()
+    sa.setMinimumWidth(left.minimumWidth() + extra)
+    sa.setMaximumWidth(left.maximumWidth() + extra)
+    ui.scrollLeft = sa
+    return sa
+
+
+def scroll_tab_pages(tabs):
+    """Wrap every page of a QTabWidget in a scroll area (2026-11-12): a page whose content is
+    wider or taller than the window scrolls instead of overlapping or squashing its boxes.
+    Index, title, tooltip and the current tab are kept; use page_of()/index_of_page() to
+    compare pages."""
+    cur = tabs.currentIndex()
+    blocked = tabs.blockSignals(True)          # the re-insertions are not tab changes
+    for i in range(tabs.count()):
+        page = tabs.widget(i)
+        if hasattr(page, "_scrolled_page"):
+            continue
+        text, tip, icon = tabs.tabText(i), tabs.tabToolTip(i), tabs.tabIcon(i)
+        tabs.removeTab(i)
+        sa = _scroll_area(page)
+        sa.setWidget(page)
+        page.show()
+        tabs.insertTab(i, sa, icon, text)
+        tabs.setTabToolTip(i, tip)
+    tabs.setCurrentIndex(cur)
+    tabs.blockSignals(blocked)
+
+
+def page_of(tabs, index):
+    """The page at index, looking through a scroll_tab_pages() wrapper."""
+    w = tabs.widget(index)
+    return getattr(w, "_scrolled_page", w)
+
+
+def index_of_page(tabs, page):
+    for i in range(tabs.count()):
+        if page_of(tabs, i) is page:
+            return i
+    return -1
 
 
 def compact_sidebar(ui, frac=0.15, cols=2, min_px=230, max_px=300):

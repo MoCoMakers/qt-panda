@@ -3,7 +3,9 @@ the PC assumes — scan_paths positions per tick, line stamps = true segment ind
 exact tick of each line's first sample, no position jump at RUN (A6 ramp), HALT stops in place
 (D62)."""
 import numpy as np
-import pytest
+
+import plain_pytest
+from plain_pytest import pytest
 
 import fw_ref
 import scan_paths as S
@@ -124,3 +126,67 @@ def test_one_way_spirals_are_refused_because_they_jump(d):
     pos, _ = _scan(fr, 2 * spec.ticks_per_frame)
     jump = np.abs(np.diff(pos, axis=0)).max(axis=1)[spec.ticks_per_frame - 1]
     assert jump > 0.4 * (spec.scan_size >> 1)                      # most of the radius in one tick
+
+
+# ------------------------------------------------------------------ FW 5.8
+@pytest.mark.parametrize("name,params,rot", [
+    ("raster", {}, 30.0), ("raster", {}, 45.0), ("spiral_fermat", {"turns": 4, "direction": "out-in"}, 15.0),
+    ("rose", {"loops": 3}, -30.0),
+])
+def test_v2_crosshatch_positions_and_frame_joins(name, params, rot):
+    """FW 5.8 transposes before rotating (sequence version 2): every tick equals scan_paths for
+    the block, frame after frame, and a rotated cross-hatch scan joins frames without a jump."""
+    spec = S.Spec(spp=2, bins=8, scan_size=40000, xo=300, yo=200)
+    blk = S.make_block(name, params, spec, rotation_deg=rot, sequence="crosshatch",
+                       sequence_version=2)
+    fr = fw_ref.FirmwareRef57(spec, blk, ramp=False)
+    N = spec.ticks_per_frame
+    pos, first = _scan(fr, 4 * N)
+    k = np.arange(1, 4 * N + 1)
+    for f in range(4):
+        sel = (k - 1) // N == f
+        ex, ey = S.ticks(blk, (k[sel] - 1) % N + 1, f)
+        np.testing.assert_array_equal(pos[sel, 0], ex)
+        np.testing.assert_array_equal(pos[sel, 1], ey)
+    steps = np.abs(np.diff(pos, axis=0)).max(axis=1)
+    inner = np.delete(steps, [f * N - 1 for f in range(1, 4)])
+    assert steps[[f * N - 1 for f in range(1, 4)]].max() <= 1.25 * inner.max() + 1
+    assert [bool(h["flags"] & 0x01) for h in fr.lines[::spec.bins]] == [False, True, False, True]
+    assert all(h["flags"] & 0x04 for h in fr.lines)
+
+
+@pytest.mark.parametrize("fw", ["5.8", "5.7"])
+def test_clamped_lines_carry_flag_0x10_on_fw58_only(fw):
+    """A scan reaching past the 16-bit DAC (here Y, offset near the top) is clamped there; FW 5.8
+    flags exactly the lines with a clamped scan tick 0x10 (x_pos >> 4 outside -32768..32767)."""
+    spec = S.Spec(spp=2, bins=8, scan_size=200000, xo=0, yo=470000)
+    fr = fw_ref.FirmwareRef57(spec, ramp=False, fw=fw)
+    pos, first = _scan(fr, 3 * spec.ticks_per_frame)
+    per = spec.spp * spec.bins
+    out = (pos >> 4 < fw_ref.DAC_MIN) | (pos >> 4 > fw_ref.DAC_MAX)
+    want = [bool(out[first + k * per:first + (k + 1) * per].any()) for k in range(len(fr.lines))]
+    got = [bool(h["flags"] & 0x10) for h in fr.lines]
+    assert any(want) and not all(want)                         # some lines clamp, some do not
+    assert got == (want if fw == "5.8" else [False] * len(want))
+
+
+@pytest.mark.parametrize("fw", ["5.8", "5.7"])
+def test_ramp0_offset_jump_while_scanning_flags_the_line_0x08(fw):
+    """RAMP 0 applies XOFS at once (FW 5.6 jump); FW 5.8 flags the line in progress 0x08, like a
+    slew.  Idle (before RUN) changes and RAMP 1 slews keep their own rules."""
+    spec = S.Spec(spp=2, bins=8, scan_size=40000, xo=100, yo=-100)
+    fr = fw_ref.FirmwareRef57(spec, ramp=False, fw=fw)
+    fr.set_offset(150, None)                                   # idle: applied, nothing flagged
+    fr.run()
+    for _ in range(spec.spp * spec.bins + 5):                  # into line 1
+        fr.tick()
+    fr.set_offset(5150, None)                                  # jump while scanning
+    assert fr.xo == 5150
+    while len(fr.lines) < 4:
+        fr.tick()
+    got = [bool(h["flags"] & 0x08) for h in fr.lines[:4]]
+    assert got == ([False, True, False, False] if fw == "5.8" else [False] * 4)
+
+
+if __name__ == "__main__":
+    plain_pytest.run(globals())

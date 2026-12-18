@@ -189,7 +189,7 @@ class STM(object):
     def open(self, device):
         logger.info(f"OPEN attempt  device={device}")
         try:
-            if device in ("EMU", "EMU56"):   # EMU56: the emulator in FW 5.6 mode (tests)
+            if device in ("EMU", "EMU56", "EMU57", "EMU58"):   # EMU56 / 57 / 58: the emulator as that FW
                 # Opt-in software firmware emulator (no hardware). Dev/test
                 # aid living beside the code in ./emulator/ (repo-excluded);
                 # imported lazily so shippable code never depends on it and
@@ -208,7 +208,7 @@ class STM(object):
                         "available (dans-software-port/emulator/ is excluded from "
                         "the public repo)") from exc
                 self.stm_serial = EmulatedSerial(
-                    timeout=1, fw="5.6" if device == "EMU56" else "5.7")
+                    timeout=1, fw={"EMU56": "5.6", "EMU57": "5.7", "EMU58": "5.8"}.get(device, "5.9"))
             elif device == "EMUFW":
                 # Firmware-in-the-loop: the real FW 5.7 C++ built for this PC
                 # (software/firmware/host, emulator/firmware_host.py).

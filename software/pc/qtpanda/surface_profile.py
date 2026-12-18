@@ -42,10 +42,16 @@ class Thresholds:
     fwdrev_warn: float = 0.50
 
 
-def fast_angle(rotation_deg, flags):
-    """Direction of the trace in sample axes: the SROT angle, +90 deg for a transposed frame."""
-    t = 90.0 if (flags or 0) & reconstruct.FLAG_TRANSPOSED else 0.0
-    return (float(rotation_deg) + t) % 360.0
+def fast_angle(rotation_deg, flags, swap_first):
+    """Direction of the trace in DAC axes (degrees, counter-clockwise with Y up).
+    Unswapped frames: the SROT angle.  Cross-hatch odd frames (flag 0x01): FW >= 5.8 swaps
+    before rotating (swap_first, cap XORD), so the trace runs at angle + 90; FW <= 5.7 rotated
+    first and then swapped, which mirrors the direction: 90 - angle (audit 2026-11-05; the old
+    formula assumed the 5.8 order for every recording)."""
+    a = float(rotation_deg)
+    if (flags or 0) & reconstruct.FLAG_TRANSPOSED:
+        a = a + 90.0 if swap_first else 90.0 - a
+    return a % 360.0
 
 
 def line_stats(rec, px_nm, z_nm_per_unit, pa_per_lsb):

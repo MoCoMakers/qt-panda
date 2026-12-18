@@ -26,7 +26,10 @@ import copilot_bridge  # noqa: E402
 import main  # noqa: E402
 
 w = main.Widget()
-s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+# One fixed local port for every e2e script (QTPANDA_E2E_PORT overrides): a random port made
+# the firewall ask on every run, and the bridge call timed out while it waited.  Not 8765,
+# the live GUI's copilot port.
+port = int(os.environ.get("QTPANDA_E2E_PORT", "8791"))
 copilot_bridge.start(w, port=port)
 URL = f"http://127.0.0.1:{port}"
 result = {}

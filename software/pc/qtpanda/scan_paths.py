@@ -25,7 +25,10 @@ Paths
   spokes v1         out-and-back rays through the centre at evenly spaced angles
   rose v1           figure-8 (x = sin t, y = sin 2t) precessing about the centre: all-sine drive
 Transforms (any path, per frame): rotation by an angle (Q15 cos/sin stored as integers) and a
-transpose (fast axis swap).  Sequences: `crosshatch` = transpose on every other frame.
+transpose (fast axis swap).  Sequences: `crosshatch` = transpose on every other frame.  The
+order is recorded as the sequence version: 1 = rotate, then transpose (FW 5.7; every recording
+made before FW 5.8), 2 = transpose, then rotate (FW 5.8, capability XORD), so an odd frame is
+the even frame with its fast axis turned +90 degrees at any rotation.
 """
 import hashlib
 import json
@@ -264,15 +267,22 @@ LATEST = {name: max(v for (nm, v) in PATHS if nm == name) for (name, _) in PATHS
 
 
 # ------------------------------------------------------------------ transforms and sequences
-def transform(x, y, spec, cos_s=None, swap=False):
-    """Rotation about the scan centre with Q15 integers, then optional transpose (swap)."""
+def transform(x, y, spec, cos_s=None, swap=False, swap_first=False):
+    """Rotation about the scan centre with Q15 integers and the optional transpose (swap) about
+    it.  swap_first=False: rotate, then transpose (sequence version 1, FW 5.7); True: transpose,
+    then rotate (version 2, FW 5.8 sp_transform), so a swapped frame is the unswapped one with
+    its fast axis turned +90 degrees at any rotation."""
+    def _swap(x, y):
+        return spec.xo + (y - spec.yo), spec.yo + (x - spec.xo)
+
+    if swap and swap_first:
+        x, y = _swap(x, y)
     if cos_s is not None and tuple(cos_s) != (Q15, 0):
         c, s = cos_s
         u, v = x - spec.xo, y - spec.yo
         x, y = spec.xo + ((u * c - v * s) >> 15), spec.yo + ((u * s + v * c) >> 15)
-    if swap:
-        u, v = x - spec.xo, y - spec.yo
-        x, y = spec.xo + v, spec.yo + u
+    if swap and not swap_first:
+        x, y = _swap(x, y)
     return x, y
 
 
@@ -281,17 +291,61 @@ def frame_swap(block, frame):
     return seq == "crosshatch" and (frame % 2 == 1)
 
 
+def sequence_version(block):
+    """The block's transform order: 1 = rotate, then transpose (FW 5.7; a missing version is 1),
+    2 = transpose, then rotate (FW 5.8, XORD)."""
+    return int((block.get("sequence") or {}).get("version") or 1)
+
+
+def swap_first(block):
+    return sequence_version(block) >= 2
+
+
+def is_rotated(block):
+    tr = block.get("transform") or {}
+    return (int(tr.get("cos_q15", Q15)), int(tr.get("sin_q15", 0))) != (Q15, 0)
+
+
+def odd_sums_own(block):
+    """True when the block's transposed (cross-hatch odd) frames need per-bin sums from their own
+    ticks (bin_sums with frame=1): sequence version 2 with a rotation, where the transpose comes
+    before the rotation's >>15 floor and so does not commute with the per-bin sums.  Otherwise a
+    transposed frame is the exact integer transpose of frame 0 tick by tick, and swap_sums of the
+    frame-0 sums is exact (and cheaper)."""
+    return ((block.get("sequence") or {}).get("id") == "crosshatch" and swap_first(block)
+            and is_rotated(block))
+
+
+def firmware_sequence_version(firmware):
+    """The transform order a firmware runs, from its VERS reply: 2 when it reports XORD or is
+    FW 5.8 or later, 1 for a known older version, None when the string says neither."""
+    import re
+    s = str(firmware or "")
+    caps = s.split("CAPS:", 1)[1].split(",") if "CAPS:" in s else []
+    if "XORD" in (c.strip() for c in caps):
+        return 2
+    m = re.search(r"FW\s*v?(\d+)\.(\d+)", s)
+    if not m:
+        return None
+    return 2 if (int(m.group(1)), int(m.group(2))) >= (5, 8) else 1
+
+
 # ------------------------------------------------------------------ public API
 def default_block(spec):
     """What a recording without a scan_path block means: today's raster (FW 5.6)."""
     return make_block("raster", {}, spec)
 
 
-def make_block(name, params, spec, rotation_deg=0.0, sequence="none", custom=None):
+def make_block(name, params, spec, rotation_deg=0.0, sequence="none", custom=None,
+               sequence_version=1):
+    """A scan_path block.  sequence_version is the transform order the firmware runs: 1 = rotate,
+    then transpose (FW 5.7), 2 = transpose, then rotate (FW 5.8, capability XORD; the GUI passes
+    2 when the firmware reports XORD).  The default stays 1 only because every existing caller
+    and every sidecar written so far means FW 5.7; new code that knows the firmware should say."""
     cs = rot_q15(rotation_deg)
     blk = {"id": name, "version": LATEST[name], "params": dict(params),
            "transform": {"rotation_deg": rotation_deg, "cos_q15": cs[0], "sin_q15": cs[1]},
-           "sequence": {"id": sequence, "version": 1}, "spec": spec.as_dict(),
+           "sequence": {"id": sequence, "version": int(sequence_version)}, "spec": spec.as_dict(),
            "generator_sha256": generator_sha256()}
     if name == "custom":
         blk["custom_sha256"] = custom_sha256(custom)
@@ -310,7 +364,8 @@ def read_block(sidecar, spec_if_missing=None):
 
 
 def ticks(block, n, frame=0):
-    """Commanded (x_pos, y_pos) for absolute tick numbers n (1-based within the frame)."""
+    """Commanded (x_pos, y_pos) for absolute tick numbers n (1-based within the frame).  The
+    transform order follows the block's sequence version (sequence_version)."""
     spec = Spec.from_dict(block["spec"])
     p = dict(block.get("params") or {})
     if block["id"] == "custom":
@@ -319,7 +374,8 @@ def ticks(block, n, frame=0):
     x, y = fn(np.asarray(n, dtype=np.int64), spec, p)
     tr = block.get("transform") or {}
     cs = (tr.get("cos_q15", Q15), tr.get("sin_q15", 0))
-    return transform(np.asarray(x, np.int64), np.asarray(y, np.int64), spec, cs, frame_swap(block, frame))
+    return transform(np.asarray(x, np.int64), np.asarray(y, np.int64), spec, cs, frame_swap(block, frame),
+                     swap_first(block))
 
 
 def frame_ticks(block, frame=0):
@@ -332,10 +388,12 @@ def frame_ticks(block, frame=0):
 MAP_CHUNK_TICKS = 1 << 16          # ticks per work unit of bin_sums (cache-sized; bounds memory)
 
 
-def bin_sums(block, workers=None, chunk_ticks=MAP_CHUNK_TICKS):
-    """Exact integer sums of the commanded (x, y) over every bin's spp ticks, frame-0 orientation
-    (no transpose), as (segments, bins) int64 arrays.  Streams the frame in chunks of whole bins,
-    so memory stays bounded at any frame size (audit A6: 512 px at 1 line/s and 100 kHz is 51 M
+def bin_sums(block, workers=None, chunk_ticks=MAP_CHUNK_TICKS, frame=0):
+    """Exact integer sums of the commanded (x, y) over every bin's spp ticks, as (segments, bins)
+    int64 arrays, in the orientation of frames with the parity of `frame` (default 0: no
+    transpose; frame=1 is needed for the odd frames of a block where odd_sums_own() is True,
+    otherwise swap_sums of the frame-0 result is the same and cheaper).  Streams the frame in
+    chunks of whole bins, so memory stays bounded at any frame size (audit A6: 512 px at 1 line/s and 100 kHz is 51 M
     ticks per frame; materialising them took GBs).  Chunks run on a thread pool (numpy releases
     the GIL in the array arithmetic); the sums are exact integers, so the result does not depend
     on the chunking or the worker count."""
@@ -349,7 +407,7 @@ def bin_sums(block, workers=None, chunk_ticks=MAP_CHUNK_TICKS):
     def work(b0):
         b1 = min(b0 + per, nb)
         n = np.arange(b0 * spec.spp + 1, b1 * spec.spp + 1, dtype=np.int64)
-        x, y = ticks(block, n, 0)
+        x, y = ticks(block, n, frame)
         sx[b0:b1] = x.reshape(b1 - b0, spec.spp).sum(-1)
         sy[b0:b1] = y.reshape(b1 - b0, spec.spp).sum(-1)
 
@@ -367,7 +425,9 @@ def bin_sums(block, workers=None, chunk_ticks=MAP_CHUNK_TICKS):
 
 def swap_sums(sx, sy, spec, frame_swapped):
     """The transpose (cross-hatch odd frames) of per-bin sums: the swap is an exact integer map
-    x' = xo + (y - yo), y' = yo + (x - xo) applied per tick, so it commutes with the sum."""
+    x' = xo + (y - yo), y' = yo + (x - xo) applied per tick AFTER the rotation (sequence
+    version 1), so it commutes with the sum.  Not for a rotated version-2 block (odd_sums_own):
+    there the transpose precedes the rotation's floor; use bin_sums(block, frame=1)."""
     if not frame_swapped:
         return sx, sy
     k = spec.spp
@@ -378,11 +438,21 @@ def reconstruct(block, frame=0, sums=None):
     """Map of one frame: for every (segment, bin), the mean commanded position over its ticks
     (exactly what the firmware averaged over, not the bin midpoint) and the first tick.
     Returns dict of (segments, bins) arrays: x, y (position units, float64), tick0 (int64).
-    Memory-bounded (bin_sums); `sums` = a cached bin_sums(block) result (frame parity is applied
-    here, so one computation serves every frame of a recording)."""
+    Memory-bounded (bin_sums).  `sums` = a cached bin_sums(block) result (frame 0): the frame
+    parity is applied here with swap_sums, so one computation serves every frame of a sequence
+    version 1 or unrotated recording.  A rotated version-2 block's odd frames need their own sums
+    (odd_sums_own): pass sums={0: bin_sums(block), 1: bin_sums(block, frame=1)}; a plain tuple
+    serves its even frames, and missing odd sums are computed here."""
     spec = Spec.from_dict(block["spec"])
-    sx, sy = sums if sums is not None else bin_sums(block)
-    sx, sy = swap_sums(sx, sy, spec, frame_swap(block, frame))
+    swapped = frame_swap(block, frame)
+    own = swapped and odd_sums_own(block)
+    if isinstance(sums, dict):
+        sums = sums.get(1 if own else 0)
+    elif own:
+        sums = None                                   # a tuple is frame-0 sums: not this frame's
+    sx, sy = sums if sums is not None else bin_sums(block, frame=1 if own else 0)
+    if not own:
+        sx, sy = swap_sums(sx, sy, spec, swapped)
     tick0 = (np.arange(spec.segments * spec.bins, dtype=np.int64) * spec.spp + 1).reshape(
         spec.segments, spec.bins)
     return dict(x=sx / float(spec.spp), y=sy / float(spec.spp), tick0=tick0, spec=spec)
@@ -556,7 +626,10 @@ def fw_check(block):
 
 
 def fw_commands(block):
-    """Commands that make FW 5.7 run this block (send while halted, before RUN)."""
+    """Commands that make FW 5.7 run this block (send while halted, before RUN).  The transform
+    order is the firmware's own: a rotated cross-hatch block of sequence version 2 runs as
+    recorded only on FW 5.8 (XORD), version 1 only on FW 5.7 (scan_panel builds version 2 when
+    the firmware reports XORD and refuses rotation with cross-hatch otherwise)."""
     if block["id"] not in FW_PATH_IDS:
         raise ValueError(f"{block['id']} has no firmware mode")
     tr = block.get("transform") or {}

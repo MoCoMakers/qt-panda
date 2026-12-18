@@ -405,13 +405,18 @@ class PlotFrame(QtWidgets.QWidget):
         self.image_item.setImage(image_data, autoLevels=False)
 
         if extent:
-            y_start, y_end, x_start, x_end = extent
+            # Convention (audit 2026-11-05): image_data is indexed [x, y] (pyqtgraph's default
+            # column-major order: the first axis runs horizontally) and extent is
+            # [x_start, x_end, y_start, y_end] in DAC codes.  With invertY the image then
+            # matches the red box: DAC X left->right, DAC Y top->bottom.  The old unpacking
+            # named the pairs the other way round and callers passed transposed images.
+            x_start, x_end, y_start, y_end = extent
 
             rect = QtCore.QRectF(
-                y_start,
                 x_start,
-                y_end - y_start,
-                x_end - x_start
+                y_start,
+                x_end - x_start,
+                y_end - y_start
             )
 
             self.image_item.setRect(rect)

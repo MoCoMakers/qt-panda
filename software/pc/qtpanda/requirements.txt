@@ -5,3 +5,4 @@ numpy>=1.24
 pyserial
 tifffile
 gwyfile
+Pillow         # image / GIF export (replay player, replay_frames; imported lazily)
