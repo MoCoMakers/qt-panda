@@ -26,3 +26,14 @@ raw/
 # Machine state: COM port, DAC parking point, display prefs. Not source.
 software/pc/qtpanda/qtpanda.ini
 software/pc/qtpanda/qtpanda-settings-backup.reg
+# Per-bench list of boards/piezos + current selection (hardware_setup.py)
+software/pc/qtpanda/hardware_setup.json
+
+# Test and build scratch kept inside the repo (never the system temp folder; CLAUDE.md)
+software/pc/qtpanda/tests/_tmp/
+software/firmware/tests/path_check/build/
+software/firmware/build/
+software/firmware/host/build/
+
+# Generated review/report folders (HTML, figures, facts): shared via TeamUpdate bundles and artifacts, not git (operator 2026-12-17)
+docs/reviews/

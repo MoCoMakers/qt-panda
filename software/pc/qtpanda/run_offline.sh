@@ -3,7 +3,7 @@
 # Runs the full test suite, the regression harness, and the capture demos.
 # Docker Desktop needs Windows host paths; override REPO if yours differs.
 set -e
-REPO="${REPO:-C:/Users/enact/Projects/qt-panda}"
+REPO="${REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"   # repo root, from this script's location
 QT="$REPO/dans-software-port/pc/qtpanda"
 EMU="$REPO/docs/ai/research-harness/software-mockup/emulator"
 DATA="$REPO/TeamUpdate/data"

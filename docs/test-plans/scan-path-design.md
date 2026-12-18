@@ -224,6 +224,24 @@ Settings: Oct-22-like (19 ticks/bin, KIGA 4.6, 500 pA), a 14 nm scan, X-Y drift 
 5. Overlap versus new pixels is counted in the **drift-registered sample frame**. Revisits average out noise and measure change; new pixels extend coverage.
 6. Emulator playback: the emulator serves the simulated stream, so the live GUI's gridding and display are tested end to end.
 
+## 9.1 · Firmware command set (FW 5.7, as built 2026-10-24)
+
+All refused (counted in DIAG; `ERR busy` under PROT 2) while scanning or ramping. `scan_paths.fw_commands(block)` produces them from a recording's `scan_path` block; `scan_paths.fw_check(block)` applies the same overflow limits as the firmware.
+
+| Command | Meaning |
+|---|---|
+| `SPTH 0` | raster (FW 5.6 code path, default) |
+| `SPTH 1 turns speed dir sense` | spiral_arch; speed 0 cav / 1 clv; dir 0 out / 1 in / 2 out-in; sense ±1 |
+| `SPTH 2 turns dir sense` | spiral_fermat |
+| `SPTH 3 loops rotate_per_loop sense` | loops_centre (loops ≤ 256; rotation as a u32 phase, 2^32 = one turn) |
+| `SPTH 4 spokes stride sense` | spokes |
+| `SPTH 5 loops precession_q16` | rose |
+| `SROT cos sin` | rotation, Q15 integers (identity 32768 0); applies to any path, raster included |
+| `SSEQ 0\|1` | sequence: none / crosshatch (transpose on odd frames) |
+| `PDMP n frame` | prints `PDMP k x y` for ticks 1…n of a frame, computed by the same code the ISR runs; the bench check against `scan_paths.ticks()` |
+
+Limits: non-raster paths need `LRPT 1`; ticks per frame N < 2^31; spirals N·turns < 2^31; rose N·precession < 2^47. A RUN with an invalid combination is refused. The firmware sine table `sin_table.hpp` is generated from `scan_paths.SIN_TABLE` (test-checked). `custom` has no firmware mode yet.
+
 ## 10 · Build order (each step usable on its own)
 
 1. `scan_paths.py`: generators for the catalogue, `reconstruct()`, coverage map, golden test vectors; reader support for the `scan_path` block (absent = `raster v1`). PC only, no risk.

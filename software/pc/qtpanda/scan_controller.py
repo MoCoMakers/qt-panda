@@ -1,5 +1,6 @@
 from typing import Optional
 from PySide6.QtCore import QObject, Signal, Slot
+import fw_args
 import stm_control
 from calibration import Calibration
 from serial_reader import SerialReaderThread
@@ -18,6 +19,7 @@ class ScanController(QObject):
     """
 
     lineReady    = Signal(int, object, object)  # (line_number, z_arr, err_arr)
+    recordReady  = Signal(object)               # serial_reader.LineRecord (v1 and v2 frames)
     lockInPoint  = Signal(int, int, int, int)   # (idx, bias_lsb, in_phase, quad)
     asciiLine    = Signal(str)                  # passthrough for status/IV/etc.
     statusFrame  = Signal(int, int, int, int, int, int)  # passthrough 'S' frames
@@ -28,6 +30,7 @@ class ScanController(QObject):
     zUpdated     = Signal(int)                  # latest Z as 16-bit DAC code (0..65535)
     engaged      = Signal()
     retracted    = Signal()
+    halted       = Signal()                     # every HALT, whoever sent it (P3)
     runningChanged = Signal(bool)               # True when scan stream is live
 
     # Sigma-delta shift: 20-bit z_pos → 16-bit DAC code (POSITION_BITS-DAC_BITS).
@@ -63,17 +66,25 @@ class ScanController(QObject):
     # root cause of "continuous never finds the morphology" (2026-07-15).
     _POSITION_PER_DAC_LSB = 16   # 2^(POSITION_BITS-20 minus DAC_BITS-16)
 
-    def _nm_to_xy_lsb_span(self, nm: float) -> int:
-        """Convert an XY *span/offset* in nm to firmware 20-bit position
-        units (DAC LSB x 16).
+    def _nm_to_lsb_span(self, nm: float, axis: str) -> int:
+        """Convert a span/offset in nm along `axis` ("x" or "y") to firmware 20-bit position
+        units (DAC LSB x 16), with that axis's calibration.
 
         This is a delta (no midpoint offset): the firmware adds scanSize/xo
         directly into the scan-counter projection, then sigma-delta divides
         by 16 on the way to the 16-bit DAC.
         """
-        v = nm / self._cal.piezo_x_nm_per_v
-        return int(round(v / self._cal.dac_x_v_per_lsb
+        if axis not in ("x", "y"):
+            raise ValueError("axis must be 'x' or 'y'")
+        v = nm / getattr(self._cal, f"piezo_{axis}_nm_per_v")
+        return int(round(v / getattr(self._cal, f"dac_{axis}_v_per_lsb")
                          * self._POSITION_PER_DAC_LSB))
+
+    def _nm_to_xy_lsb_span(self, nm: float) -> int:
+        """The scan SIZE (and X offset) in position units.  The firmware has one SCSZ for both
+        axes (a square in DAC codes); the X calibration defines it.  Y offsets use
+        _nm_to_lsb_span(nm, "y") (audit 2026-11-05: YOFS was converted with the X calibration)."""
+        return self._nm_to_lsb_span(nm, "x")
 
     def _pa_to_setpoint_lsb(self, pa: float) -> int:
         """Convert a tunnel-current setpoint in pA to ADC LSB magnitude.
@@ -126,6 +137,7 @@ class ScanController(QObject):
                 self._reader.wait(2000)
             try:
                 self._reader.lineFrame.disconnect()
+                self._reader.lineRecord.disconnect()
                 self._reader.lockInPoint.disconnect()
                 self._reader.asciiLine.disconnect()
                 self._reader.statusFrame.disconnect()
@@ -136,6 +148,7 @@ class ScanController(QObject):
 
         self._reader = SerialReaderThread(self._stm.stm_serial)
         self._reader.lineFrame.connect(self._on_line_frame)
+        self._reader.lineRecord.connect(self.recordReady)
         self._reader.lockInPoint.connect(self.lockInPoint)
         self._reader.asciiLine.connect(self.asciiLine)
         # Signal-to-signal: re-emitted on the reader thread, so a
@@ -182,6 +195,7 @@ class ScanController(QObject):
         """Send HALT and stop the background reader thread."""
         self._send('HALT')
         self._stop_reader()
+        self.halted.emit()
 
     @Slot()
     def engage(self):
@@ -218,7 +232,7 @@ class ScanController(QObject):
         self.xo_nm = xo_nm
         self.yo_nm = yo_nm
         self._send(f'XOFS {self._nm_to_xy_lsb_span(xo_nm)}')
-        self._send(f'YOFS {self._nm_to_xy_lsb_span(yo_nm)}')
+        self._send(f'YOFS {self._nm_to_lsb_span(yo_nm, "y")}')
 
     # -------------------------------------------------------------------------
     # Feedback parameters
@@ -247,12 +261,12 @@ class ScanController(QObject):
     @Slot(float)
     def set_kp(self, v: float):
         self.kp = v
-        self._send(f'KPGA {v}')
+        self._send(f'KPGA {fw_args.fw_float(v)}')
 
     @Slot(float)
     def set_ki(self, v: float):
         self.ki = v
-        self._send(f'KIGA {v}')
+        self._send(f'KIGA {fw_args.fw_float(v)}')
 
     # -------------------------------------------------------------------------
     # Reader accessor (for bytes_pending display)

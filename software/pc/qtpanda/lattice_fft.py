@@ -25,6 +25,8 @@ import numpy as np
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "replay"))
 import sweep_index                                     # noqa: E402
+import frame_logger                                    # noqa: E402
+import observer                                        # noqa: E402
 
 AU_LATTICE_NM = 0.288      # Au(111) nearest-neighbor spacing
 DC_EXCLUDE = 3             # FFT bins around DC to ignore
@@ -37,7 +39,9 @@ def median_stack(frames_path):
     Uses the z channel when the CC loop wrote it (nonzero variance),
     else the error/current channel.  Folds at the recording's own
     geometry (record pixel count), immune to session-start settings."""
-    recs = sweep_index.load_frames(frames_path)
+    # Records WITH their header flags and CRC status (audit 2026-11-05: load_frames dropped
+    # both, so cross-hatch parity came from a fallback and CRC-bad lines were drawn).
+    recs, v2 = sweep_index.load_records(frames_path)
     if not recs:
         raise SystemExit("empty frames file")
     # Dominant (modal) geometry, not the first record's: recordings often
@@ -48,14 +52,27 @@ def median_stack(frames_path):
         k = len(r[2]) // 2
         widths[k] = widths.get(k, 0) + 1
     w = max(widths, key=widths.get)
-    recs = [r for r in recs if len(r[2]) // 2 == w]
-    idx = sweep_index.build_index(frames_path, image_height=w, records=recs)
-    full = [s for s in idx["sweeps"] if not s["partial"]]
+    keep = [k for k, r in enumerate(recs) if len(r[2]) // 2 == w]
+    recs = [recs[k] for k in keep]
+    v2 = [v2[k] for k in keep] if v2 else None
+    idx = sweep_index.build_index(frames_path, image_height=w, records=recs, v2=v2)
+    if not idx.get("raster", True):
+        raise SystemExit("lattice FFT: raster recordings only (this one ran a scan path)")
+    skip = frozenset(idx.get("crc_bad_records") or ())
+    sidecar = frame_logger.read_sidecar(frames_path) or {}
+    full = [s for s in idx["sweeps"] if not s["partial"] and s["dir"] in ("up", "down")]
+    orients = [observer.raster_from_sidecar(sidecar, bool(s.get("transposed"))) for s in full]
+    if any(o.quarter_turns is None for o in orients):
+        raise SystemExit("lattice FFT: rotated raster at an angle that is not a quarter turn "
+                         "(the resampled corners would add FFT artefacts)")
     if len(full) < 3:
         raise SystemExit(f"only {len(full)} full sweeps — need >= 3")
     for chan in ("z_trace", "e_trace"):
-        imgs = [np.asarray(sweep_index.sweep_image(recs, s, w, w, chan),
-                           float) for s in full]
+        # every sweep in the observer frame (D69): cross-hatch parities and quarter-turn
+        # rotations stack on the same axes
+        imgs = [np.asarray(observer.to_observer(
+                    sweep_index.sweep_image(recs, s, w, w, chan, skip=skip), o), float)
+                for s, o in zip(full, orients)]
         imgs = [np.nan_to_num(a, nan=np.nanmedian(a)) for a in imgs]
         if np.std(imgs[0]) > 1e-9:
             return np.median(np.stack(imgs), axis=0), len(full), w, chan

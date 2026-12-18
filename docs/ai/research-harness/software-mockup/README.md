@@ -1,6 +1,6 @@
 # Software mockup — real PC software vs. an emulated Arduino, in Docker
 
-Run the **actual** `pc/qtpanda` code against a **software-emulated STM
+Run the **actual** `software/pc/qtpanda` code against a **software-emulated STM
 controller** — no Teensy, no preamp, no tip. Two containers wired by a virtual
 serial link, launched with one `docker compose up`.
 
@@ -79,7 +79,7 @@ In the window: enter `/tmp/stm_pty` in the COM field → **Open** → go to the
 **Stability** tab → **Start**. Needs an X server (Linux or WSLg). This image is
 heavier (PySide6); the headless path above needs neither Qt nor a display and is
 the recommended default. GUI stability logs are written into the mounted
-`pc/qtpanda` working copy (or set the Save field to `/out`).
+`software/pc/qtpanda` working copy (or set the Save field to `/out`).
 
 ## What's faithful vs. simplified
 
@@ -90,7 +90,7 @@ the recommended default. GUI stability logs are written into the mounted
   plausible synthetic data so those tabs don't hang — they are *not* a physics
   model. Only the **Stability / GSTS current stream** is physically grounded.
 - The tunneling model uses `I = I0·exp(-2κz)` with φ = 4 eV, matching
-  `pc/qtpanda/stab_metrics.py` (the single source of truth shared with the GUI).
+  `software/pc/qtpanda/stab_metrics.py` (the single source of truth shared with the GUI).
 
 ## Notes
 

@@ -10,10 +10,55 @@ import time
 
 import pytest
 
+# Isolation: the suite never writes the operator's data or settings.  Every in-process test
+# gets a scratch data root (logs, journals, recordings) and a scratch settings ini; the
+# subprocess e2e tests set their own.  Must run before data_paths / main are imported.
+import tempfile
+_TMP_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp")   # inside the repo
+os.makedirs(_TMP_ROOT, exist_ok=True)
+tempfile.tempdir = _TMP_ROOT       # any tempfile use in a test lands inside the repo too
+_SCRATCH = tempfile.mkdtemp(prefix="session_", dir=_TMP_ROOT)
+os.environ["QTPANDA_DATA"] = os.path.join(_SCRATCH, "data")
+os.environ.setdefault("QTPANDA_SETTINGS", os.path.join(_SCRATCH, "settings.ini"))
+os.environ.setdefault("QTPANDA_SETUP", os.path.join(_SCRATCH, "hardware_setup.json"))
+# The old native settings store (Windows registry) is machine state: tests must never read it.
+os.environ["QTPANDA_LEGACY_SETTINGS"] = os.path.join(_SCRATCH, "legacy_native.ini")
+
+# tests/_tmp/ holds scratch analysis scripts (gitignored); some are named *_test.py and read
+# local recordings or sys.argv at import, which aborts collection of the real suite.
+collect_ignore_glob = ["_tmp/*"]
+
+
+
+def pytest_configure(config):
+    """pytest's tmp_path folders live inside the repo too, not in the system temp folder."""
+    if not config.option.basetemp:
+        config.option.basetemp = os.path.join(_TMP_ROOT, "pytest")
+
+
 # Make the package modules importable (tests/ is a subdir of qtpanda/).
 _PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG not in sys.path:
     sys.path.insert(0, _PKG)
+
+
+@pytest.fixture(autouse=True)
+def _xodd_restore():
+    """The cross-hatch odd-frame placement (reconstruct.XHATCH_ODD, D76) is process-wide and the
+    live view sets it from its settings: restore it after every test."""
+    import reconstruct
+    old = reconstruct.XHATCH_ODD["mode"]
+    yield
+    reconstruct.set_xhatch_odd_mode(old)
+
+
+@pytest.fixture
+def xodd_transpose():
+    """Pin the commanded-geometry placement (plain transpose) for tests of the A10 transpose
+    pipeline against emulated data generated with the commanded geometry."""
+    import reconstruct
+    reconstruct.set_xhatch_odd_mode("transpose")
+    yield
 
 
 @pytest.fixture(scope="session")

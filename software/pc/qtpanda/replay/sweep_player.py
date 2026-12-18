@@ -9,6 +9,7 @@ session journals).  No hardware, no COM port — built to work days later.
 
     python sweep_player.py 2026-Jul-15            # a day (name or path)
     python sweep_player.py path\\to\\scan_x.frames  # a single run
+    python sweep_player.py 2026-Oct-22 --stamped  # pre-v2 row placement (revert)
 
 Layout:
   * A/B panes side by side, each showing one completed sweep with its
@@ -19,8 +20,9 @@ Layout:
     down=below; partial sweeps orange), journal events are vertical lines
     (notes yellow, settings magenta, session boundaries white).  Click to
     seek A to the nearest sweep.
-  * "B follows A" locks B at a sweep offset for side-by-side comparison;
-    uncheck to park B anywhere (e.g. compare 19:07 against 20:31).
+  * "Lock B to A" keeps B at its current distance from A while stepping or
+    playing; drag B to change the distance (locking never moves B).  Uncheck
+    to park B anywhere (e.g. compare 19:07 against 20:31).
   * Shared display levels (2–98 percentile of A) so A/B compare honestly.
     Missing lines in partial sweeps render at the low level and the label
     says PARTIAL n/H.
@@ -28,7 +30,7 @@ Layout:
     down sweeps of a continuous scan sit slightly offset, so mixing them
     makes playback and GIFs jitter.  The filter hides the other
     direction's timeline dots and every navigation path honors it: step,
-    play, timeline click/drag, the B offset (counted in visible sweeps)
+    play, timeline click/drag, the locked A-B distance (counted in visible sweeps)
     and GIF A → B.
 """
 import bisect
@@ -50,6 +52,8 @@ sys.path.insert(
 
 import data_paths
 import frame_logger
+import observer
+import reconstruct
 import sweep_index
 import timeline_doc
 
@@ -89,14 +93,57 @@ class DayData:
                            for n in os.listdir(self.folder)
                            if n.endswith(".frames"))
         self._records = {}
+        self._sidecars = {}       # frames_path -> sidecar dict (rotation, firmware: observer frame)
+        self._v2 = {}             # frames_path -> 'G' record dicts (FW 5.7 LFMT 2) or None
+        self._lines = {}          # (frames_path, line_index) -> (row indices, frames)
         self.sweeps = []          # (frames_path, index_meta, sweep_dict)
         for fp in files:
             idx = sweep_index.load_or_build(fp, height)
             for s in idx["sweeps"]:
                 self.sweeps.append((fp, idx, s))
         self.sweeps.sort(key=lambda x: x[2]["t_start"])
+        self.numbers = self._legacy_numbers()
         self.markers = self._load_markers()
         self.timeline = timeline_doc.load(self.folder)   # None if absent
+
+    def _legacy_numbers(self):
+        """Display number per sweep that keeps the day numbering of earlier index versions
+        (D39/D47), so sweep numbers in reports and notes (#20, #1808) stay valid.  Where an
+        older index mis-folded a geometry stretch (CN6), a corrected sweep that splits an old
+        one gets a letter (#870a, #870b) and one that merges several old ones shows how many
+        it absorbed (#871+2)."""
+        old = []                                     # (t_start, file, legacy i) for the day
+        for fp in dict.fromkeys(fp for fp, _, _ in self.sweeps):
+            idx = next(ix for f, ix, _ in self.sweeps if f == fp)
+            if idx.get("legacy_same", True):
+                old += [(s["t_start"], fp, s["i"]) for f, _, s in self.sweeps if f == fp]
+            else:
+                old += [(t, fp, i) for i, t, _, _ in idx["legacy_sweeps"]]
+        old.sort(key=lambda x: x[0])
+        num = {(fp, i): n for n, (_, fp, i) in enumerate(old)}
+        groups = []
+        for fp, _, s in self.sweeps:
+            groups.append([num[(fp, j)] for j in s.get("legacy", [s["i"]]) if (fp, j) in num])
+        shared = {}
+        for g in groups:
+            if g:
+                shared[g[0]] = shared.get(g[0], 0) + 1
+        labels, used = [], {}
+        for g in groups:
+            if not g:
+                labels.append("#?")
+            elif shared[g[0]] > 1:                   # one old sweep split into several
+                k = used.get(g[0], 0)
+                used[g[0]] = k + 1
+                labels.append(f"#{g[0]}{chr(ord('a') + k)}")
+            elif len(g) > 1:                         # several old sweeps merged into one
+                labels.append(f"#{g[0]}+{len(g) - 1}")
+            else:
+                labels.append(f"#{g[0]}")
+        return labels
+
+    def number(self, i):
+        return self.numbers[i] if 0 <= i < len(self.numbers) else f"#{i}"
 
     def _load_markers(self):
         out = []
@@ -123,23 +170,86 @@ class DayData:
 
     def records(self, fp):
         if fp not in self._records:
-            self._records[fp] = sweep_index.load_frames(fp)
+            self._records[fp], self._v2[fp] = sweep_index.load_records(fp)
         return self._records[fp]
 
+    def v2(self, fp):
+        self.records(fp)
+        return self._v2[fp]
+
+    def orientation(self, i):
+        """observer.Orientation of entry i (D69): non-raster frames are position grids (already
+        the DAC frame); raster sweeps take the rotation and cross-hatch order the firmware
+        reported (the index keeps no block for rasters, so it comes from the sidecar)."""
+        fp, _idx, s = self.sweeps[i]
+        if s["dir"] == "frame":
+            return observer.grid()
+        if fp not in self._sidecars:
+            self._sidecars[fp] = frame_logger.read_sidecar(fp) or {}
+        return observer.raster_from_sidecar(self._sidecars[fp], bool(s.get("transposed")))
+
+    # Row placement (pipeline v2, D34/D39): "slip_corrected" (default) or
+    # "stamped" (the pre-v2 images, exact revert).  Sweep numbering is the same in both.
+    line_index = sweep_index.DEFAULT_LINE_INDEX
+
+    def lines(self, fp, idx):
+        """(row indices or None = stamped, per-record frames or None) of a file."""
+        key = (fp, self.line_index)
+        if key not in self._lines:
+            lines, frames = sweep_index.line_frames_for(self.records(fp), idx, self.line_index,
+                                                        self.v2(fp))
+            self._lines[key] = (None if self.line_index == "stamped" else lines, frames)
+        return self._lines[key]
+
     def image(self, i, channel):
+        """Raw image of entry i in physical axes: a raster sweep (cross-hatch odd frames
+        transposed back), or a non-raster frame gridded with the path map (A11).  CRC-bad
+        records are never drawn."""
         fp, idx, s = self.sweeps[i]
-        H = idx["image_height"]
+        lines, frames = self.lines(fp, idx)
+        skip = frozenset(idx.get("crc_bad_records") or ())
+        if s["dir"] == "frame":
+            mode = (idx.get("line_index_info") or {}).get("mode")
+            img, _cnt, _ext = reconstruct.path_frame_image(
+                self.records(fp), [s], idx["scan_path"], channel,
+                lines if (lines is not None and mode == "tick") else None, skip, s["H"] or 1)
+            return img, idx, s
+        H = s.get("H", idx["image_height"])          # per-epoch fold height (CN6)
         half = next(e["pixels_per_direction"] for e in idx["epochs"]
                     if e["epoch"] == s["epoch"])
         return sweep_index.sweep_image(self.records(fp), s, H, half or 1,
-                                       channel), idx, s
+                                       channel, lines, skip, frames), idx, s
 
     def label(self, i):
         fp, idx, s = self.sweeps[i]
-        arrow = "▲" if s["dir"] == "up" else "▼"
-        part = ("" if not s["partial"]
-                else f"  PARTIAL {s['lines']}/{idx['image_height']}")
-        sid = f"  s{idx['session']}" if idx.get("session") else ""
+        if s["dir"] == "frame":
+            arrow = f"■ {(idx.get('scan_path') or {}).get('id', 'path')} frame {s.get('frame')}"
+            full = (idx.get("scan_path") or {}).get("spec", {}).get("segments", s["lines"])
+        else:
+            arrow = "▲" if s["dir"] == "up" else "▼"
+            full = s.get("H", idx["image_height"])
+        # Two short lines (HTML <br>) so a long title cannot widen its column and
+        # push the other image off-centre (2026-10-30).  Line 1: which sweep and
+        # its scale; line 2: flags and signal quality.  The session id and the
+        # .frames name were dropped there: the sweep number identifies it.
+        part = ("" if not s["partial"] else f"  PARTIAL {s['lines']}/{full}")
+        if s.get("transposed"):
+            part += "  [cross-hatch: transposed]"
+        if (s.get("line_repeat") or 1) != 1:
+            part += f"  LRPT {s['line_repeat']}"
+        for key, txt in (("dropped", "dropped"), ("n_crc_bad", "CRC-bad (not shown)"),
+                         ("n_torn", "torn"), ("n_slewed", "offset-slew"),
+                         ("n_clamped", "clamped at the DAC limit")):
+            if s.get(key):
+                part += f"  {s[key]} {txt}"
+        if s.get("z_state") and s["z_state"] != "tracking":
+            part += {"rail": "  [Z AT RAIL: no signal]", "frozen": "  [Z frozen: feedback off]",
+                     "retracted": "  [retracted]"}[s["z_state"]]
+        if s.get("timing_suspect"):
+            part += f"  TIMING? {s.get('line_rate_hz') or 0:.2f} lines/s"
+        if s.get("no_current") is not None:
+            part += (f"  ·  no current {s['no_current'] * 100:.0f}%"
+                     f"  ·  clipped {s['clipped'] * 100:.0f}%")
         # Physical scale: per-sweep (journaled SCSZ, follows mid-scan
         # zooms — sweep_index stamps it), falling back to the sidecar's
         # capture-time value for indexes built before 2026-07-31.
@@ -148,12 +258,28 @@ class DayData:
         if size_nm:
             half = next((e["pixels_per_direction"] for e in idx["epochs"]
                          if e["epoch"] == s["epoch"]), None) or 1
-            nm = (f"  ·  ~{float(size_nm):g} nm across "
+            nm = (f"  ·  ~{float(size_nm):g} nm "
                   f"({float(size_nm) / half:.3f} nm/px)")
         else:
             nm = "  ·  scan size unknown"
-        return (f"#{i}  {arrow}  {_fmt(s['t_start'])}–{_fmt(s['t_end'])}"
-                f"{nm}{part}{sid}  [{os.path.basename(fp)}]")
+        hw = _setup_text((idx.get("settings") or {}).get("setup"))
+        if hw:
+            nm += f"  ·  {hw}"
+        return (f"{self.number(i)}  {arrow}  {_fmt(s['t_start'])}–{_fmt(s['t_end'])}{nm}"
+                f"<br>{part.lstrip(' ·')}")
+
+
+def _setup_text(setup):
+    """Rig · piezo · preamp gain from a sidecar's settings.setup (hardware_setup
+    snapshot, 2026-11-20); '' for recordings made before it existed."""
+    if not setup:
+        return ""
+    # "board" was the rig key before 2026-11-21; old sidecars still carry it.
+    rig = setup.get("rig") or setup.get("board")
+    parts = [(e or {}).get("name") for e in (rig, setup.get("piezo"))]
+    if setup.get("preamp_gain"):
+        parts.append(f"{float(setup['preamp_gain']):g}X")
+    return " · ".join(p for p in parts if p)
 
 
 class Player(QtWidgets.QWidget):
@@ -162,6 +288,7 @@ class Player(QtWidgets.QWidget):
         self.data = data
         self.a = 0
         self.b = min(1, len(data.sweeps) - 1)
+        self._b_off = 1           # B's distance from A in navigable sweeps while locked
         self._bks = (data.timeline or {}).get("brackets", [])
         self._hidden_levels = set()
         self._dir_keep = None                 # None = both directions
@@ -197,6 +324,11 @@ class Player(QtWidgets.QWidget):
         self.hist.sigLevelsChanged.connect(self._sync_b_lut)
         self.hist.gradient.sigGradientChanged.connect(self._sync_b_lut)
         glw.addItem(self.hist, col=2)
+        # D69: what was applied to get each image into the observer frame, always visible
+        # (the physical orientation stays "unverified" until the bench check, audit D-g)
+        glw.nextRow()
+        self.lbl_obs_a = glw.addLabel("", col=0, size="8pt")
+        self.lbl_obs_b = glw.addLabel("", col=1, size="8pt")
         self._split.addWidget(glw)
         bottom = QtWidgets.QWidget()
         self._bottom = QtWidgets.QVBoxLayout(bottom)
@@ -207,7 +339,10 @@ class Player(QtWidgets.QWidget):
         self._split.setCollapsible(0, False)
 
         # -- transport -------------------------------------------------------
+        # Two rows: navigation/compare on top, display/processing below (one
+        # row elided every label once the v2 display options arrived).
         bar = QtWidgets.QHBoxLayout()
+        disp = QtWidgets.QHBoxLayout()
         self.btn_prev = QtWidgets.QPushButton("◀")
         self.btn_play = QtWidgets.QPushButton("▶ play")
         self.btn_next = QtWidgets.QPushButton("▶|")
@@ -225,10 +360,10 @@ class Player(QtWidgets.QWidget):
         self.spin_speed.setValue(4.0)
         self.spin_speed.setKeyboardTracking(False)
         bar.addWidget(self.spin_speed)
-        bar.addWidget(QtWidgets.QLabel("channel"))
+        disp.addWidget(QtWidgets.QLabel("channel"))
         self.cmb_chan = QtWidgets.QComboBox()
         self.cmb_chan.addItems(CHANNELS)
-        bar.addWidget(self.cmb_chan)
+        disp.addWidget(self.cmb_chan)
         bar.addWidget(QtWidgets.QLabel("sweeps"))
         self.cmb_dir = QtWidgets.QComboBox()
         self.cmb_dir.addItems([lbl for lbl, _ in DIR_FILTERS])
@@ -238,13 +373,28 @@ class Player(QtWidgets.QWidget):
             "Step, play, timeline seek, the B offset and the GIF all skip "
             "the hidden direction; its timeline dots are hidden too.")
         bar.addWidget(self.cmb_dir)
+        # Row placement (pipeline v2, D34/D39): FW <= 5.6 stamps each line
+        # one too high after the first Y cycle; "slip-corrected" puts rows
+        # where they were scanned.  "stamped" = the pre-v2 images exactly.
+        # Sweep numbers (#1808 ...) are identical in both.
+        disp.addWidget(QtWidgets.QLabel("rows"))
+        self.cmb_rows = QtWidgets.QComboBox()
+        self.cmb_rows.addItems(["slip-corrected", "stamped"])
+        self.cmb_rows.setCurrentIndex(0 if data.line_index == "slip_corrected" else 1)
+        self.cmb_rows.setToolTip(
+            "slip-corrected (default): firmware <= 5.6 numbers every line "
+            "one too high after the first Y cycle, so up/down pairs sit 2 "
+            "rows apart; this puts each row where it was scanned.  "
+            "stamped: the old images exactly (revert).  Change-log: "
+            "<recording>.corrections.json.  Sweep numbering is unchanged.")
+        disp.addWidget(self.cmb_rows)
         self.chk_auto = QtWidgets.QCheckBox("auto levels")
         self.chk_auto.setChecked(True)
         self.chk_auto.setToolTip(
             "Re-level (2–98 percentile of A) on every sweep, like the "
             "live raster's autolevel.  Uncheck to hold your manual "
             "histogram levels while stepping/playing.")
-        bar.addWidget(self.chk_auto)
+        disp.addWidget(self.chk_auto)
         # Display convention (I-10): peaks bright, valleys dark.  Stored Z
         # (higher = toward the sample) and error (setpoint - log current)
         # both put a peak LOW, so both are shown negated.  Display and
@@ -256,14 +406,42 @@ class Player(QtWidgets.QWidget):
             "for both Z and error.  Untick for raw stored values, where "
             "peaks show dark.  TIFF/GSF exports are always raw.")
         self.chk_peaks.toggled.connect(self._peaks_toggled)
-        bar.addWidget(self.chk_peaks)
-        self.chk_lock = QtWidgets.QCheckBox("B follows A, offset")
+        disp.addWidget(self.chk_peaks)
+        # Same option model as the live view (pipeline v2 Run, B6): row
+        # alignment and the down-sweep drift shift, display only.
+        self.cmb_align = QtWidgets.QComboBox()
+        self.cmb_align.addItems(["no row align"] + list(reconstruct.ROW_ALIGN_METHODS))
+        self.cmb_align.setToolTip("Per-row background removal (display only), as in the live view.")
+        disp.addWidget(self.cmb_align)
+        self.chk_plane = QtWidgets.QCheckBox("plane level")
+        self.chk_plane.setToolTip("Subtract the fitted sample tilt (display only).  Almost every "
+                                  "sample sits at a slight slope; the index stores the tilt per "
+                                  "sweep, separated from Z drift with up/down pairs.")
+        disp.addWidget(self.chk_plane)
+        # D64: the up/down calibration places down sweeps in the up sweep's frame.
+        # Default = the value recorded with each recording; manual = the boxes; off = none.
+        self.cmb_updown = QtWidgets.QComboBox()
+        self.cmb_updown.addItems(["up/down cal: recorded", "up/down cal: manual",
+                                  "up/down cal: off"])
+        self.cmb_updown.setToolTip(
+            "Where the down sweeps sit (D64).  recorded: the calibration saved with the "
+            "recording (recordings before D64 have none: 0, 0).  manual: the dx/dy boxes.  "
+            "off: unplaced.  Vacated edge pixels are empty; nothing wraps.")
+        disp.addWidget(self.cmb_updown)
+        self.sb_dx = QtWidgets.QSpinBox(); self.sb_dx.setRange(-128, 128)
+        self.sb_dy = QtWidgets.QSpinBox(); self.sb_dy.setRange(-128, 128)
+        for name, sb in (("dx", self.sb_dx), ("dy", self.sb_dy)):
+            sb.setToolTip("Up/down calibration (columns, rows) used in manual mode; in "
+                          "recorded mode they show the recording's value.")
+            disp.addWidget(QtWidgets.QLabel(name))
+            disp.addWidget(sb)
+        self.chk_lock = QtWidgets.QCheckBox("Lock B to A")
+        self.chk_lock.setToolTip(
+            "On: B keeps its current distance from A while you step, play or move A.\n"
+            "Drag the blue B line to change that distance. Turning the lock on never moves B.\n"
+            "Off: B stays parked where you drag it.")
         self.chk_lock.setChecked(True)
         bar.addWidget(self.chk_lock)
-        self.spin_off = QtWidgets.QSpinBox()
-        self.spin_off.setRange(-9999, 9999)
-        self.spin_off.setValue(1)
-        bar.addWidget(self.spin_off)
         self.chk_raw_markers = QtWidgets.QCheckBox("all raw markers")
         bar.addWidget(self.chk_raw_markers)
         self.btn_export = QtWidgets.QToolButton()
@@ -310,7 +488,9 @@ class Player(QtWidgets.QWidget):
             self.btn_rows.setMenu(menu)
             bar.addWidget(self.btn_rows)
         bar.addStretch()
+        disp.addStretch()
         self._bottom.addLayout(bar)
+        self._bottom.addLayout(disp)
 
         # -- timeline --------------------------------------------------------
         self.tl = pg.PlotWidget(
@@ -352,8 +532,14 @@ class Player(QtWidgets.QWidget):
         self.cmb_chan.currentIndexChanged.connect(lambda _:
                                                   self.seek(self.a))
         self.cmb_dir.currentIndexChanged.connect(self._set_dir_filter)
-        self.spin_off.valueChanged.connect(lambda _: self.seek(self.a))
-        self.chk_lock.toggled.connect(lambda _: self.seek(self.a))
+        self.cmb_rows.currentIndexChanged.connect(self._set_line_index)
+        self.cmb_align.currentIndexChanged.connect(lambda _: self.seek(self.a))
+        self.chk_plane.toggled.connect(lambda _: self.seek(self.a))
+        self.sb_dx.valueChanged.connect(lambda _: self._manual_changed())
+        self.sb_dy.valueChanged.connect(lambda _: self._manual_changed())
+        self.cmb_updown.currentIndexChanged.connect(lambda _: self._updown_mode_changed())
+        self.sb_dx.setEnabled(False); self.sb_dy.setEnabled(False)      # recorded mode first
+        self.chk_lock.toggled.connect(self._lock_toggled)
         self.chk_raw_markers.toggled.connect(
             lambda _: (self._draw_timeline(), self.seek(self.a)))
         self.playing = False
@@ -390,7 +576,8 @@ class Player(QtWidgets.QWidget):
                     e["t"], angle=90,
                     pen=pg.mkPen(EVENT_PENS.get(e.get("kind", "note"),
                                                 (200, 200, 200)), width=2),
-                    label=str(e.get("label", "")),
+                    # pyqtgraph str.format()s the label: escape braces from notes like "raster {}"
+                    label=str(e.get("label", "")).replace("{", "{{").replace("}", "}}"),
                     labelOpts={"rotateAxis": (1, 0), "position": 0.92,
                                "anchors": [(0, 0), (0, 0)]})
                 ln.setToolTip(f"{_fmt(e['t'])} {e.get('kind')}: "
@@ -404,9 +591,10 @@ class Player(QtWidgets.QWidget):
                 ln.setToolTip(f"{_fmt(t)} {typ}: {txt}")
                 self.tl.addItem(ln)
         shown = [self.data.sweeps[i] for i in self._vis]
-        full = [(s[2]["t_end"], 1 if s[2]["dir"] == "up" else -1)
+        ypos = {"up": 1, "down": -1, "frame": 0}        # non-raster frames on the axis
+        full = [(s[2]["t_end"], ypos.get(s[2]["dir"], -1))
                 for s in shown if not s[2]["partial"]]
-        part = [(s[2]["t_end"], 1 if s[2]["dir"] == "up" else -1)
+        part = [(s[2]["t_end"], ypos.get(s[2]["dir"], -1))
                 for s in shown if s[2]["partial"]]
         if full:
             self.tl.plot([t for t, _ in full], [y for _, y in full],
@@ -567,7 +755,7 @@ class Player(QtWidgets.QWidget):
         if self.chk_lock.isChecked():
             # Offset counts navigable sweeps, so "+1" under "▲ up only"
             # means the next up sweep, not the down sweep in between.
-            p = self._pos(self.a) + self.spin_off.value()
+            p = self._pos(self.a) + self._b_off
             self.b = self._vis[max(0, min(len(self._vis) - 1, p))]
         elif (self._dir_keep
               and self.data.sweeps[self.b][2]["dir"] != self._dir_keep):
@@ -575,7 +763,7 @@ class Player(QtWidgets.QWidget):
         chan = self.cmb_chan.currentText()
         img_a, _, sa = self.data.image(self.a, chan)
         img_b, _, sb = self.data.image(self.b, chan)
-        img_a, img_b = self._disp(img_a), self._disp(img_b)
+        img_a, img_b = self._disp(img_a, self.a, chan), self._disp(img_b, self.b, chan)
         lo, hi = np.nanpercentile(img_a, [2, 98])
         if not np.isfinite(lo) or hi <= lo:
             lo, hi = 0.0, 1.0
@@ -586,6 +774,8 @@ class Player(QtWidgets.QWidget):
         self._sync_b_lut()
         self.lbl_a.setText("A  " + self.data.label(self.a))
         self.lbl_b.setText("B  " + self.data.label(self.b))
+        self.lbl_obs_a.setText(observer.describe(self.data.orientation(self.a)))
+        self.lbl_obs_b.setText(observer.describe(self.data.orientation(self.b)))
         self.cur_a.setValue(sa["t_end"])
         self.cur_b.setValue(sb["t_end"])
         if self.br_cur_a is not None:
@@ -608,61 +798,73 @@ class Player(QtWidgets.QWidget):
             self.data.folder,
             f"export_sweep{i}_{chan}_{int(s['t_end'] * 1000)}.gsf")
         path, _flt = QtWidgets.QFileDialog.getSaveFileName(
-            self, f"Export {which} — sweep #{i} ({chan})", default,
+            self, f"Export {which} — sweep {self.data.number(i)} ({chan})", default,
             "Gwyddion GSF, physical axes (*.gsf);;"
             "TIFF float32, raw data (*.tiff *.tif);;"
             "PNG, as displayed (*.png)")
         if not path:
             return
         try:
-            note = self._write_export(path, img, idx, s, chan)
+            note = self._write_export(path, img, idx, s, chan, i)
             QtWidgets.QToolTip.showText(
                 QtGui.QCursor.pos(), f"Exported: {path}\n{note}", self)
-            print(f"[EXPORT] {which} sweep#{i} {chan} -> {path}  {note}")
+            print(f"[EXPORT] {which} sweep{self.data.number(i)} {chan} -> {path}  {note}")
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Export failed", str(e))
 
-    def _write_export(self, path, img, idx, s, chan):
-        """Returns a one-line note about what was written."""
-        arr = np.asarray(img, np.float32)
+    def _write_export(self, path, img, idx, s, chan, i):
+        """Returns a one-line note about what was written.  Every format has the screen's
+        geometry (D69): PNG is the screen render; TIFF and GSF are the stored values with the
+        same geometric corrections (up/down calibration of down sweeps, observer frame)."""
+        ext = os.path.splitext(path)[1].lower()
+        orient = self.data.orientation(i)
+        if ext == ".png":
+            # Visual export: the screen's current levels + colormap.
+            from PIL import Image
+            Image.fromarray(self._render_rgb(img, i, chan)).save(path)
+            return "8-bit render at current levels/colormap (observer frame)"
+        arr = reconstruct.render_raw(img, self.options(s), s["dir"], orient)
         finite = arr[np.isfinite(arr)]
         fill = float(finite.min()) if finite.size else 0.0
         data = np.nan_to_num(arr, nan=fill)
-        ext = os.path.splitext(path)[1].lower()
         settings = idx.get("settings") or {}
         # per-sweep scale first — the sidecar value is stale after
         # mid-scan zooms (see label())
         size_nm = s.get("scan_size_nm") or settings.get("scan_size_nm")
+        span_nm = float(size_nm) * observer.side_factor(orient) if size_nm else None
         title = (f"{idx.get('source', '')} sweep#{s['i']} {s['dir']} {chan} "
                  f"{_fmt(s['t_start'])}-{_fmt(s['t_end'])}")
-        if ext == ".png":
-            # Visual export: the screen's current levels + colormap.
-            from PIL import Image
-            Image.fromarray(self._render_rgb(data)).save(path)
-            return "8-bit render at current levels/colormap"
         if ext in (".tif", ".tiff"):
             import tifffile
             meta = {"channel": chan, "sweep": s["i"], "dir": s["dir"],
                     "t_start": s["t_start"], "t_end": s["t_end"],
                     "source": idx.get("source", ""),
-                    "session": idx.get("session")}
+                    "session": idx.get("session"),
+                    "orientation": observer.describe(orient),
+                    "observer": orient.as_dict(),
+                    "updown": self.options(s).as_dict()}
+            if settings.get("setup"):
+                meta["setup"] = settings["setup"]   # board / piezo / preamp gain
             if size_nm:
                 meta["scan_size_nm"] = size_nm
+                meta["image_span_nm"] = span_nm
             tifffile.imwrite(path, data, metadata=meta)
-            return "float32 raw data + metadata"
+            return "float32 stored values, observer frame + metadata"
         if ext == ".gsf":
             if size_nm:
-                xr = yr = float(size_nm) * 1e-9
-                note = f"physical axes embedded: {size_nm} nm"
+                xr = yr = span_nm * 1e-9
+                note = f"physical axes embedded: {span_nm:g} nm"
             else:
                 xr = yr = 1.0
                 title += " [scan size UNKNOWN - axes not physical]"
                 note = "WARNING: no scan_size_nm in sidecar; axes not physical"
-            self._write_gsf(
-                path, data, xr, yr,
-                x_off=float(settings.get("x_offset_nm") or 0.0) * 1e-9,
-                y_off=float(settings.get("y_offset_nm") or 0.0) * 1e-9,
-                title=title)
+            title += f" [{observer.describe(orient)}]"
+            # Gwyddion's XOffset/YOffset is the image CORNER (row 0, column 0), not the scan
+            # centre the sidecar stores: before 2026-11-05 every GSF sat half a scan off.
+            xc = float(settings.get("x_offset_nm") or 0.0) * 1e-9
+            yc = float(settings.get("y_offset_nm") or 0.0) * 1e-9
+            self._write_gsf(path, data, xr, yr, x_off=xc - xr / 2.0, y_off=yc - yr / 2.0,
+                            title=title)
             return note
         raise ValueError(f"unsupported file type: {ext}")
 
@@ -673,14 +875,60 @@ class Player(QtWidgets.QWidget):
         self.hist.setLevels(-hi, -lo)
         self.seek(self.a)
 
-    def _disp(self, img):
-        """Raw stored values -> display convention (peaks bright)."""
-        return -np.asarray(img) if self.chk_peaks.isChecked() else img
+    def _updown_for(self, s):
+        """(dx, dy, source) of the up/down calibration for sweep s under the chosen mode."""
+        mode = ("recorded", "manual", "off")[self.cmb_updown.currentIndex()]
+        if mode == "off":
+            return 0, 0, "off"
+        if mode == "manual" or s is None:
+            return self.sb_dx.value(), self.sb_dy.value(), "manual"
+        idx = next((ix for _, ix, sw in self.data.sweeps if sw is s), None)
+        rec = reconstruct.recorded_updown((idx or {}).get("settings"))
+        if rec is None or not rec[2]:
+            return 0, 0, "recorded"                  # none recorded (pre-D64) or recorded off
+        return rec[0], rec[1], "recorded"
 
-    def _render_rgb(self, data):
-        """uint8 RGB of an array (RAW values) at the screen's current
-        levels + LUT, in the same display convention as the screen."""
-        data = self._disp(data)
+    def _show_recorded(self, s):
+        """Recorded mode: the boxes show the recording's value (read-only)."""
+        if self.cmb_updown.currentIndex() != 0:
+            return
+        dx, dy, _ = self._updown_for(s)
+        for sb, v in ((self.sb_dx, dx), (self.sb_dy, dy)):
+            sb.blockSignals(True); sb.setValue(v); sb.blockSignals(False)
+
+    def _updown_mode_changed(self):
+        manual = self.cmb_updown.currentIndex() == 1
+        self.sb_dx.setEnabled(manual); self.sb_dy.setEnabled(manual)
+        self.seek(self.a)
+
+    def _manual_changed(self):
+        if self.cmb_updown.currentIndex() == 1:
+            self.seek(self.a)
+
+    def options(self, s=None):
+        """The shared RunOptions the screen shows (reconstruct.RunOptions, B6)."""
+        k = self.cmb_align.currentIndex()
+        dx, dy, src = self._updown_for(s)
+        return reconstruct.RunOptions(
+            line_index=self.data.line_index, peaks_bright=self.chk_peaks.isChecked(),
+            row_align=None if k == 0 else self.cmb_align.currentText(),
+            plane_level=self.chk_plane.isChecked(),
+            drift_dx=dx, drift_dy=dy, updown=src)
+
+    def _disp(self, img, i, chan=None):
+        """Raw stored values of entry i -> what the screen shows, through the shared render
+        (peaks bright, up/down calibration of down sweeps, row alignment, then the observer
+        frame, D69).  The entry index is required: its orientation comes with it."""
+        s = self.data.sweeps[i][2]
+        self._show_recorded(s)
+        return reconstruct.render(img, chan or self.cmb_chan.currentText(), self.options(s),
+                                  s["dir"] if s["dir"] != "frame" else None,
+                                  self.data.orientation(i))
+
+    def _render_rgb(self, data, i, chan=None):
+        """uint8 RGB of entry i's RAW values at the screen's current
+        levels + LUT, exactly as the screen shows it (observer frame)."""
+        data = self._disp(data, i, chan)
         lo, hi = self.hist.getLevels()
         span = (hi - lo) or 1.0
         arr = np.nan_to_num(np.asarray(data, np.float32), nan=lo)
@@ -707,7 +955,7 @@ class Player(QtWidgets.QWidget):
         dir_lbl, dir_keep = DIR_FILTERS[self.cmb_dir.currentIndex()]
         fps, ok = QtWidgets.QInputDialog.getDouble(
             self, "GIF A → B",
-            f"{n} frames (sweep #{i0} → #{i1}, {dir_lbl}, "
+            f"{n} frames (sweep {self.data.number(i0)} → {self.data.number(i1)}, {dir_lbl}, "
             f"{self.cmb_chan.currentText()}, current levels/colormap)\n"
             "Frame rate (fps):", 10.0, 0.5, 60.0, 1)
         if not ok:
@@ -724,7 +972,7 @@ class Player(QtWidgets.QWidget):
             frames = []
             for k, i in enumerate(idxs):
                 img, _idx, _s = self.data.image(i, chan)
-                frames.append(Image.fromarray(self._render_rgb(img)))
+                frames.append(Image.fromarray(self._render_rgb(img, i, chan)))
                 if k % 100 == 99:
                     print(f"[GIF] rendered {k + 1}/{n}")
             frames[0].save(path, save_all=True, append_images=frames[1:],
@@ -787,14 +1035,21 @@ class Player(QtWidgets.QWidget):
         if i != self.a:
             self.seek(i)
 
+    def _lock_toggled(self, on):
+        """Locking keeps B where it is: the distance is taken from the current A and B."""
+        if on:
+            self._b_off = self._pos(self.b) - self._pos(self.a)
+        self.seek(self.a)
+
     def _drag_b(self, line):
         i = self._nearest(line.value())
         if self.chk_lock.isChecked():
-            # B is locked to A: dragging B adjusts the offset instead
+            # B is locked to A: dragging B sets the distance it keeps
             # (counted in visible sweeps, matching seek()).
             off = self._pos(i) - self._pos(self.a)
-            if off != self.spin_off.value():
-                self.spin_off.setValue(off)          # triggers a refresh
+            if off != self._b_off:
+                self._b_off = off
+                self.seek(self.a)
         elif i != self.b:
             self.b = i
             self.seek(self.a)
@@ -806,6 +1061,10 @@ class Player(QtWidgets.QWidget):
     def _br_click(self, ev):
         self._seek_time(
             self.br.getPlotItem().vb.mapSceneToView(ev.scenePos()).x())
+
+    def _set_line_index(self, k):
+        self.data.line_index = "slip_corrected" if k == 0 else "stamped"
+        self.seek(self.a)
 
     def keyPressEvent(self, ev):
         if ev.key() == QtCore.Qt.Key_Space:
@@ -825,13 +1084,25 @@ def main():
     height = None
     if "--height" in sys.argv:
         height = int(sys.argv[sys.argv.index("--height") + 1])
+    # Progress lines on the console: a launch that looks hung (bundle double-
+    # clicked, 2026-10-30) shows where it is, and the window is raised so it
+    # cannot open hidden behind the console.
+    t0 = time.monotonic()
     data = DayData(target, height)
+    print(f"[player] {len(data.sweeps)} sweeps indexed ({time.monotonic() - t0:.1f} s)", flush=True)
+    if "--stamped" in sys.argv:       # pre-v2 row placement (exact revert, D34)
+        data.line_index = "stamped"
     if not data.sweeps:
         raise SystemExit(f"no sweeps found under {target}")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = Player(data)
     w.resize(1250, 1000)
     w.show()
+    w.raise_()
+    w.activateWindow()
+    print(f"[player] window open ({time.monotonic() - t0:.1f} s)", flush=True)
+    import faulthandler
+    faulthandler.cancel_dump_traceback_later()    # the bundle's startup watchdog
     app.exec()
 
 

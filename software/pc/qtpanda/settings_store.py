@@ -32,13 +32,23 @@ no ``QSettings`` user at all, so it needs nothing from this module; the
 resolution still works if it is ever copied there, because it is relative to
 this file rather than the working directory.
 
-Migration from the old native store runs automatically the first time, and
-can be re-run by hand afterwards (useful if a GUI was still running and wrote
-fresh values to the registry on exit):
+Migration from the old native store is MANUAL only (since 2026-12-17):
 
     python settings_store.py --migrate        # only fills in missing keys
     python settings_store.py --migrate --force
     python settings_store.py --show
+
+Until 2026-12-17 it ran automatically whenever the ini did not exist.  That
+made a fresh clone (or a deleted qtpanda.ini) on a machine that once ran the
+old GUI silently import the July registry values - preamp/gain 5X, COM5, an
+old DAC parking point - while the same clone on a clean machine started at
+the 1X code default.  Found by test_conversions failing only after a test
+had built the main window (each fresh scratch ini was filled from the
+registry).  Operator 2026-12-17: the default is 1X; a missing ini must start
+from the safe code defaults.  tests/test_settings_fresh_clone.py guards it.
+
+``QTPANDA_LEGACY_SETTINGS`` (full path to an .ini) stands in for the old
+native store; the test suite sets it so nothing ever reads the real registry.
 """
 import os
 import sys
@@ -86,29 +96,46 @@ def settings_path():
     return os.path.join(d, "qtpanda.ini")
 
 
-_migrated = False
+EXAMPLE = os.path.join(_HERE, "qtpanda.ini.example")
+
+
+def _seed_from_example(path):
+    """First run (fresh clone, deleted ini): create the ini from the shipped
+    qtpanda.ini.example - the documented safe defaults (preamp 1X, no bench
+    state) - so `python main.py` needs no manual setup step (operator
+    2026-12-17).  The example's serial port is Windows-style (COM5); on other
+    systems that line is commented out so the port box starts empty."""
+    if os.path.isfile(path) or not os.path.isfile(EXAMPLE):
+        return False
+    with open(EXAMPLE, encoding="utf-8") as f:
+        text = f.read()
+    if not sys.platform.startswith("win"):
+        text = "\n".join(("; " + ln) if ln.strip().startswith("port=") else ln for ln in text.splitlines()) + "\n"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    print("[settings] first run: created %s from qtpanda.ini.example" % path)
+    return True
 
 
 def settings():
     """The project-local QSettings.  Same API as before — only the backing
     store moves, so every existing value()/setValue() call site is unchanged.
-    Qt creates the file on the first write.
 
-    If the ini does not exist yet, the old native store is drained into it
-    once, so an already-configured bench keeps its DAC operating point,
-    preamp gain and port instead of silently falling back to code defaults.
+    A missing ini is created from qtpanda.ini.example (safe defaults, preamp
+    1X); the old native store is never read implicitly (module docstring).
     """
-    global _migrated
-    if not _migrated and not os.path.isfile(settings_path()):
-        _migrated = True
-        try:
-            migrate_from_native(verbose=False)
-        except Exception as e:                     # never block the GUI
-            print("[settings] migration skipped: %s" % e)
-    return QSettings(settings_path(), QSettings.IniFormat)
+    p = settings_path()
+    try:
+        _seed_from_example(p)
+    except OSError as e:                           # never block the GUI
+        print("[settings] could not create %s from the example: %s" % (p, e))
+    return QSettings(p, QSettings.IniFormat)
 
 
 def _legacy():
+    env = os.environ.get("QTPANDA_LEGACY_SETTINGS")
+    if env:                                        # tests: a stand-in file, never the registry
+        return QSettings(os.path.abspath(env), QSettings.IniFormat)
     return QSettings(_LEGACY_ORG, _LEGACY_APP)
 
 

@@ -33,7 +33,7 @@ services:
       POLL_HZ:         ${POLL_HZ:-20}
       OUT_CSV:         /out/mockup_stability.csv
     volumes:
-      - ../../../../pc/qtpanda:/app/qtpanda:ro   # real PC source, read-only
+      - ../../../../software/pc/qtpanda:/app/qtpanda:ro   # real PC source, read-only
       - ./out:/out                               # captured CSVs land here
 
   # Optional: the actual PySide6 GUI. Needs an X server (Linux/WSLg).
@@ -51,6 +51,6 @@ services:
       DISPLAY:         ${DISPLAY:-:0}
       QT_QPA_PLATFORM: xcb
     volumes:
-      - ../../../../pc/qtpanda:/app/qtpanda      # writable: GUI logs land here
+      - ../../../../software/pc/qtpanda:/app/qtpanda      # writable: GUI logs land here
       - ./out:/out
       - /tmp/.X11-unix:/tmp/.X11-unix:rw

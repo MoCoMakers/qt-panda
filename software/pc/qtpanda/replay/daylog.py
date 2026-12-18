@@ -45,7 +45,7 @@ KINDS = {
     "raw_":        ("raw ISR capture",
                     "python raw_scan_reconstruct.py {p} <scan.frames> <spp> <px>"),
     "scan_":       ("continuous-scan frames",
-                    "python replay_frames.py {p}"),
+                    "python replay/sweep_player.py {p}"),
     "scst_":       ("legacy scan (verbatim)",
                     'python -c "import scst_logger,sys;'
                     "print(scst_logger.rebuild(sys.argv[1]))\" {p}"),

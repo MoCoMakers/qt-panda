@@ -1,0 +1,36 @@
+; qtpanda.ini.example - starting point for the GUI's local settings file.
+;
+; The GUI keeps its settings in software/pc/qtpanda/qtpanda.ini (gitignored: it is bench state).
+; A fresh clone has no qtpanda.ini: on the first `python main.py` the GUI creates it from THIS
+; file automatically (no manual step).  On Linux/macOS the COM5 port line is commented out in
+; the created copy.  Deleting qtpanda.ini resets the GUI to these defaults on the next start.
+;
+; Same format on every OS (QSettings IniFormat).  Lines starting with ';' are comments.
+; QTPANDA_SETTINGS=<path to an .ini> points the GUI at another file.
+; Never put machine paths (user folders, drive letters) in a committed copy.
+
+[preamp]
+; Preamp gain as selected in the GUI drop-down (1 = 1X, 5 = 5X).  ALL data so far was taken at 1X.
+; At 5X the same setpoint in pA is sent as 5x the ADC counts: only change it in the GUI drop-down.
+gain=1
+
+[serial]
+; Teensy port.  Pick yours (the GUI also has a port box; --port on the command line overrides):
+;   Windows: COM5 (Device Manager -> Ports)
+;   Linux:   /dev/ttyACM0
+;   macOS:   /dev/cu.usbmodemXXXXXXX
+; Offline: EMU (Python emulator) or EMUFW (real firmware built for the PC, needs QTPANDA_HOST_CXX).
+port=COM5
+
+[scan]
+; Rescans per line (1 = off).
+line_repeat=1
+
+[General]
+; Display/processing preferences (safe defaults).  Bench-specific values such as the DAC parking
+; point ([dac] x, y), drift_corr_x/y and the up/down calibration are written by the GUI as you
+; work; they are deliberately not set here.
+row_align_on=false
+row_align_method=Median
+peaks_bright=false
+plane_level_on=true

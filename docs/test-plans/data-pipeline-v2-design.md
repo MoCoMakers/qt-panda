@@ -39,6 +39,29 @@ Decisions and assumptions: [`../DECISIONS.md`](../DECISIONS.md). Why this is nee
 - **Needs firmware:** this goes in the one-flash milestone with F2, F8 and F9.
 - **The lossless route:** the 100 kHz raw tap (every tick's ADC, Z, error) allows the exact per-tick rebuild. Today it only records while halted (I-9). Fixing I-9 gives a gold-standard check of what the frames compress.
 
+### 1.1 · As built in FW 5.7 (2026-10-24; D43)
+
+`LFMT 2` switches line frames from 'L' to 'V' (default stays `LFMT 1` until the bench gate). Big-endian throughout:
+
+| Bytes | Field |
+|---|---|
+| 0 | `0x56` ('V') |
+| 1–2 | u16 line number (segment index; the same counter as 'L', R19-fixed) |
+| 3–4 | u16 bins N (= pixels per line) |
+| 5–8 | u32 tick of the line's first sample (counts every timer interrupt) |
+| 9–10 | u16 boot ID (random per boot) |
+| 11–12 | u16 seq: lines completed since RUN (a gap = a dropped line) |
+| 13–14 | u16 frame: frames completed since RUN |
+| 15 | u8 path id (SPTH; 0 = raster) |
+| 16 | u8 flags: bit0 transposed (crosshatch odd frame), bit1 sums cover the final LRPT pass only, bit2 rotated |
+| 17 … | i32 z[N], i32 err[N] (exactly the 'L' payload) |
+| … | i32 sum_adc[N] (signed ADC minus VOFS, all ticks), i32 sum_log[N] (logTable over valid ticks), u16 n_valid[N], u16 n_clip[N], u16 n_lost[N] |
+| −4 | u8 status: bit0 torn (a later line started overwriting this buffer while it was sent) |
+| −3..−2 | u16 CRC-16/CCITT-FALSE over the 'V' magic through the status byte (D51) |
+| −1 | `0x0A` |
+
+Size 17 + 22·N + 4 bytes (512 bins: 11.3 kB per line; at 20 lines/s about 230 kB/s). Related commands: `VTHR lo hi` (valid band, default 64 / 32000), `VOFS offset` (ADC offset removed before the bands and sums), `RATE` (realised rate query), `DIAG` (adds torn_lines, isr_max_cyc, tick, boot, refused, lfmt, path, ramp, prot).
+
 ## 2 · One reconstruction module, used everywhere (D31)
 
 Today the live raster, replay and analysis scripts each turn frames into images their own way. Proposed: `reconstruct.py` (PC), versioned like the scan paths, used by all three.

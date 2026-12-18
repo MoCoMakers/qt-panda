@@ -14,7 +14,10 @@ Convention (loaded by sweep_player, written per day folder):
                     "detail": str?} ],
       "events":  [ {"t": s, "kind": K, "label": str,
                     "important": bool} ],
-      "brackets": [ {"t0": s, "t1": s, "level": 0..9, "label": str} ]
+      "brackets": [ {"t0": s, "t1": s, "level": 0..9, "label": str} ],
+      "level_names": {"0": str, ...}   (optional: what each bracket row
+                                        means; make_bundle prints it in the
+                                        bundle README's START HERE section)
     }
 
     region kinds: session | scanning | stability | raw | approach | legacy

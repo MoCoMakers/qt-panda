@@ -1,0 +1,8 @@
+# Development, test-suite and offline-analysis dependencies (on top of requirements.txt).
+#   pip install -r software/pc/requirements.txt -r software/pc/requirements-dev.txt
+# Same versioning policy as requirements.txt: no minor/patch pins.
+
+pytest          # test suite: cd software/pc/qtpanda && python -m pytest -q tests
+scipy           # drift_chains.py, tests, most analysis scripts
+matplotlib      # analysis figures; lattice_fft.py PNG export
+opencv-python   # analysis/dec17 (NCC template matching)

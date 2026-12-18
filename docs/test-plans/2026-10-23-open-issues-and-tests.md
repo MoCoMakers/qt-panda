@@ -177,6 +177,7 @@ Lateral (X-Y) stage drift is measured routinely by feature tracking. The vertica
    - Frame-mean change (what the loop did over the moving window): +486 units/s (~30 codes/s).
    - Difference = **window sliding onto lower ground: −107 units/s (~−7 codes/s)**, a tilt of about −190 units per row along the drift. (A plain plane fit to the registered average gives the opposite sign because later, higher-Z sweeps fill the lower part of the frame: time and position are confounded; the pairwise split avoids that.)
    - Same-sample rate is higher at KIGA 4.6 (~860) than at 2.3 (~300–620) and 9 (~440). Gain and elapsed time are confounded (4.6 came later), so loop balance may be part of it. After the sweep the loop ramped ~13–18 codes/s for 15 minutes (12,000 codes), reaching Z 63,023 of 65,535.
+   - **Re-validation (RV4, 2026-10-25):** with D48 up/down pairs on tracking sweeps (whole day), tilt and Z drift separate: **+193 units/s (~12 codes/s)** at KIGA 3.067 (18 pairs), ~3× below the first split, which carried tilt. Other gains have ≤ 1 pair: the per-gain pattern above is unresolvable. Out of range the split itself reads ~18% low (RV6 C). Details: `software/pc/qtpanda/analysis/revalidation/REVALIDATION.md`.
 3. **Plan to map it:**
    1. Make the split a routine metric (live and replay): same-sample Z rate, tilt part, time to the Z rail.
    2. Separate gain from time: alternate KIGA 2.3 / 4.6 / 2.3 / 4.6 in one session; a physical drift does not care about gain.
@@ -221,6 +222,11 @@ The contour-based 3D on Oct 22 depended on the slice level moving for uncontroll
 5. **I(z) spectroscopy on a grid:** current vs height at each point; a full 3D current map and the real decay constant for converting 2–4 into nm.
 
 ---
+
+### OI-19 · GUI stalls of 5-7 s during scans · `open` (2026-11-05)
+1. **Evidence:** three times on 2026-11-05 (19:22:52, 19:24:35, 19:34:40 local; FW 5.7 on COM5, raster and cross-hatch at 10.28 Hz, 512 px), the copilot bridge's `/status` or `/frames/status` request got no answer for 5-7 s while a scan ran, and the next reading was ~70-80 lines later. No journal entry or `stm.log` error at those times; the firmware stayed connected and feedback held.
+2. **Why it matters:** a GUI thread that stops for seconds also stops reading the port; the firmware drops the rest of a frame after ~120 ms of no reads (OI-11), so raw capture and line delivery may lose data at those moments, and copilot actions time out.
+3. **Next:** log GUI-thread latency (a 100 ms heartbeat timer that journals any gap over 1 s, with what was running); compare with `dropped_lines`/DIAG around the gaps; suspects: the repaint and autolevel paths at sweep boundaries, the screenshot grab, security software (OI-11).
 
 ## 3 · Test sequences (bench)
 
@@ -316,7 +322,7 @@ Same capture with the data folder's real-time scanning relaxed, or capture redir
 | I-6 | Verify `docs/stm-techniques-backlog.md` against primary sources; add references | queued |
 | I-7 | Audit auto colour levels in live raster and replay: algorithm, per-frame vs shared, how they change what dark means | queued |
 | I-8 | ADC overrange behaviour: what the LTC2326-16 outputs when overranged (datasheet + T1/T2 data); revisit the 0 → 32767 substitution | in progress: substitution impact measured (OI-2.6) |
-| I-9 | Why raw capture records no blocks during scanning (file open, blocks only while halted); fix so the 100 kHz tap covers scans | queued |
+| I-9 | Why raw capture records no blocks during scanning (file open, blocks only while halted); fix so the 100 kHz tap covers scans | **fixed in code 2026-12-11 (D78)**: the scan reader's raw blocks were never connected to the raw logger. Verified on the firmware emulator at 12.5 kHz; **not yet verified on the bench**, and 100 kHz throughput during a scan is untested |
 | I-10 | Standardise the display convention (dark = valley) in live raster, replay and reports (OI-4) | live + replay built 2026-10-23; report v2 uses it; v1 left as stored values (reference) |
 | I-11 | Drift-registered replay mode: v2's line-by-line registration in the viewer (feature stays put, A/B compare the same sample patch) | proposed |
 | I-12 | Scan-path library, reconstruction contract and simulator (OI-17 steps 1–2) | designed |
@@ -331,7 +337,7 @@ Same capture with the data folder's real-time scanning relaxed, or capture redir
 3. **Drift should be removed line by line.** Placing each line by its own time raises up ↔ down sweep agreement (error 0.42 → 0.49). Part of v1's 8.4 px up/down offset was in-sweep shear (report v2, Section 2).
 4. **The setpoint selects a layer; it is not a contrast knob.** In the formula it is a constant offset. Through the loop it sets which ~0.38 nm band of heights sits between "no current" and "clipped". Setpoint steps are therefore a contour selector (T5); keep it at or above ~200 pA until F4.
 5. **Horizontal banding is broadband line-to-line jitter, not an overlay tone** (OI-14). That is the case for cross-hatch pairs.
-6. **Two kinds of drift, named separately.** X-Y stage drift is measured routinely by feature tracking. Z thermal drift (the tip leaving the Z range, stepper needed) is the operator's long-standing observation. A first split of the Oct 22 Z ramp gives ~+39 codes/s at the same sample points and −7 codes/s from tilt; the components are not yet mapped (OI-16).
+6. **Two kinds of drift, named separately.** X-Y stage drift is measured routinely by feature tracking. Z thermal drift (the tip leaving the Z range, stepper needed) is the operator's long-standing observation. A first split of the Oct 22 Z ramp gives ~+39 codes/s at the same sample points and −7 codes/s from tilt; with tilt separated by up/down pairs it is ~12 codes/s (RV4); the components are not yet mapped (OI-16).
 7. **The firmware is deterministic in ticks.** The commanded position per tick is exact; PC timestamps are not a time base. Tick timestamps in frames and acknowledgements (F8) and DAC-write guards (F9) follow. Every recording must carry its reconstruction recipe (OI-17 principles).
 8. **Software built today (uncommitted until the operator commits):**
    - F2: RTRC to the fully retracted end (firmware, not flashed).

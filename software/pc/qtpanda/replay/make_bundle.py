@@ -14,6 +14,13 @@ serial, read-only).
     python make_bundle.py 2026-Jul-16 [more days...] [--out DIR] [--zip]
 
 Default output: TeamUpdate/DataSyncArchive/replay-bundle-<firstday>/
+
+Reports: every *.html in a bundled day folder (e.g. the execution report) is
+also copied to the bundle's top level, and the README gets a START HERE
+section listing the reports, the SCAN-NOTES, the player and the meaning of
+each timeline row (TIMELINE.json "level_names", optional).
+``--refresh-docs`` updates scripts, README and reports without recopying
+the (large) data folders.
 """
 import argparse
 import os
@@ -33,7 +40,8 @@ FILES = [(_HERE, n) for n in
           "daylog.py")] + \
         [(_QTPANDA, n) for n in
          ("frame_logger.py", "session_journal.py", "data_paths.py",
-          "replay_frames.py")]
+          "replay_frames.py", "reconstruct.py", "scan_paths.py",
+          "timebase.py", "observer.py")]
 
 REQUIREMENTS = """\
 numpy
@@ -48,6 +56,9 @@ README = """\
 
 Sweep-by-sweep replay of continuous-scan data, fully offline (no
 hardware, read-only).
+
+## START HERE
+{start}
 
 ## Run (any OS)
     pip install -r requirements.txt      (once; needs Python 3.10+)
@@ -92,12 +103,19 @@ MAIN_PY = '''\
 """Bundle entry point: ``python main.py [day]`` from this folder (or by
 full path — it chdirs itself).  With no argument it opens the bundled
 day, or the newest one if several are bundled."""
+import faulthandler
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 os.chdir(HERE)
+
+# Startup watchdog: if the window is not open within 20 s, every thread's
+# stack goes to startup_stack.txt here (a hung double-click, 2026-10-30).
+# sweep_player.main() cancels it once the window is shown.
+_stack_file = open(os.path.join(HERE, "startup_stack.txt"), "w")
+faulthandler.dump_traceback_later(20, repeat=True, file=_stack_file)
 
 import sweep_player
 
@@ -129,6 +147,8 @@ def main():
     ap.add_argument("days", nargs="+", help="day folder names, e.g. 2026-Jul-16")
     ap.add_argument("--out", default=None)
     ap.add_argument("--zip", action="store_true")
+    ap.add_argument("--refresh-docs", action="store_true",
+                    help="keep the bundled data folders as they are; refresh scripts, README and reports only")
     args = ap.parse_args()
 
     first = args.days[0]
@@ -157,17 +177,64 @@ def main():
                   f"(see TIMELINE_SKILL.md next to this script).",
                   file=sys.stderr)
         dst = os.path.join(out, "data", day)
-        if os.path.isdir(dst):
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        if args.refresh_docs and os.path.isdir(dst):
+            # docs refresh: the day's notes/reports/timeline are small; re-copy only those
+            for n in os.listdir(src):
+                if n.lower().endswith((".html", ".md", ".json")) and not n.startswith(("scan_", "raw_", "scst_")):
+                    shutil.copy2(os.path.join(src, n), dst)
+        else:
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
         total += sum(os.path.getsize(os.path.join(r, f))
                      for r, _, fs in os.walk(dst) for f in fs)
+    # Reports and notes: HTML reports go to the bundle's top level (where a reader looks first);
+    # the README's START HERE section lists them with what to run.
+    start = []
+    for day in args.days:
+        dst = os.path.join(out, "data", day)
+        htmls = sorted(n for n in os.listdir(dst) if n.lower().endswith(".html"))
+        for n in htmls:
+            shutil.copy2(os.path.join(dst, n), out)
+        notes = sorted(n for n in os.listdir(dst) if n.startswith("SCAN-NOTES") and n.endswith(".md"))
+        start.append(f"**{day}**")
+        for n in htmls:
+            start.append(f"1. Open `{n}` (this folder) in a web browser: the report for the day "
+                         f"(self-contained, figures embedded; no Python needed).")
+        for n in notes:
+            start.append(f"1. Read `data/{day}/{n}`: short notes with a 'where to look first' table "
+                         f"(times, recordings, sweep numbers).")
+        start.append("1. Replay the data: double-click `run_player.bat` (Windows) or run "
+                     "`sh run_player.sh` (Linux/macOS), after `pip install -r requirements.txt` once. "
+                     "The timeline under the images carries the narrative rows (see below).")
+        tl = os.path.join(dst, "TIMELINE.json")
+        if os.path.isfile(tl):
+            import json
+            try:
+                tdoc = json.load(open(tl, encoding="utf-8"))
+            except ValueError:
+                tdoc = {}
+            brs = tdoc.get("brackets", [])
+            names = tdoc.get("level_names", {})  # optional: what each bracket row means
+            if brs:
+                start.append("")
+                start.append(f"   Timeline rows for {day} (top to bottom; first span of each row shown):")
+                for lv in sorted({b['level'] for b in brs}):
+                    b0 = min((b for b in brs if b["level"] == lv), key=lambda b: b["t0"])
+                    n = sum(1 for b in brs if b["level"] == lv)
+                    nm_ = names.get(str(lv))
+                    start.append(f"   - row {lv}{(' = ' + nm_) if nm_ else ''} ({n} spans), e.g. \"{b0['label']}\"")
+                start.append("")
+        if os.path.isfile(os.path.join(dst, "DAYLOG.md")):
+            start.append(f"1. `data/{day}/DAYLOG.md`: the full machine inventory of the day "
+                         f"(every file, setting and note in time order).")
+        start.append("")
     days = ", ".join(args.days)
     with open(os.path.join(out, "requirements.txt"), "w",
               encoding="utf-8") as f:
         f.write(REQUIREMENTS)
     with open(os.path.join(out, "README.md"), "w", encoding="utf-8") as f:
-        f.write(README.format(days=days, first=first))
+        f.write(README.format(days=days, first=first, start="\n".join(start)))
     with open(os.path.join(out, "run_player.bat"), "w",
               encoding="ascii") as f:
         f.write(RUN_BAT)

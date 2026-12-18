@@ -18,6 +18,7 @@ dependencies = [
     "pyserial",
     "tifffile",
     "gwyfile",
+    "Pillow",
 ]
 
 [project.scripts]

@@ -29,7 +29,11 @@ def test_superscan_output_shape_and_completeness():
     base = _synthetic()
     frames = [base, _shift(base, 1, 1), _shift(base, -1, 2), _shift(base, 2, -1)]
     hi, shifts, stats = superscan.superscan(frames, up=2)
-    assert hi.shape == (96, 96)
+    # the output is cropped to the area every registered frame covers (2026-07-31):
+    # shifts span 3 px in y and x -> (48 - 1 - 3) * 2 + 1 = 89 rows/cols at most
+    assert stats["full_shape"] == (96, 96)
+    oy0, oy1, ox0, ox1 = stats["crop_px"]
+    assert hi.shape == (oy1 - oy0, ox1 - ox0) and 80 <= hi.shape[0] < 96 and 80 <= hi.shape[1] < 96
     assert np.isfinite(hi).all()          # no holes
     assert stats["n_frames"] == 4 and stats["up"] == 2
 
@@ -38,18 +42,22 @@ def test_superscan_reduces_noise_vs_single_frame():
     rng = np.random.default_rng(0)
     base = _synthetic()
     frames = [base + rng.normal(0, 15, base.shape) for _ in range(8)]
-    hi, _, _ = superscan.superscan(frames, up=1)   # up=1 -> pure averaging
+    hi, _, st = superscan.superscan(frames, up=1)   # up=1 -> pure averaging
+    oy0, oy1, ox0, ox1 = st["crop_px"]              # compare on the kept rectangle
     # averaged noise std should be well below a single noisy frame's residual
     single_res = (frames[0] - base).std()
-    hi_res = (hi - base).std()
+    hi_res = (hi - base[oy0:oy1, ox0:ox1]).std()
     assert hi_res < single_res * 0.6
 
 
 def test_fold_frame_mirrors_descending_half():
     H, W = 4, 6
     lines = [(i, np.full(W, float(i))) for i in range(2 * H)]  # 0..7
+    # default forward_only (2026-07-31): only the ascending pass, like the live raster
     img = superscan.fold_frame(lines, H)
-    # ascending 0..3 -> rows 0..3; descending 4..7 -> rows 3,2,1,0 (overwrite)
+    assert all(np.allclose(img[r], r) for r in range(H))
+    # both passes: descending 4..7 -> rows 3,2,1,0 overwrite
+    img = superscan.fold_frame(lines, H, forward_only=False)
     assert np.allclose(img[3], 4)   # line 4 landed on row 3
     assert np.allclose(img[0], 7)   # line 7 landed on row 0
 

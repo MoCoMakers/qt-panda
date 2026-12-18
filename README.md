@@ -10,10 +10,11 @@ the surface, and records everything for faithful replay.
 
 ## Getting Started
 
-Install the Python dependencies:
+Install the Python dependencies (Python 3.10+):
 
 ```bash
 pip install -r software/pc/requirements.txt
+pip install -r software/pc/requirements-dev.txt   # optional: tests + offline analysis
 ```
 
 Run the app:
@@ -24,6 +25,15 @@ python main.py                              # GUI only
 python main.py --port COM5                  # connect to the instrument
 python main.py --port COM5 --copilot 8765   # + let an LLM drive it (see below)
 ```
+
+**First run, no setup step.** The GUI's settings live in
+`software/pc/qtpanda/qtpanda.ini` (local bench state, not in git). On a fresh
+clone the first `python main.py` creates it automatically from
+`qtpanda.ini.example`: the documented safe defaults, **preamp 1X** (all data so
+far was taken at 1X), and no bench-specific values. On Linux/macOS the Windows
+port name (COM5) is left out; pass `--port /dev/ttyACM0` (or your device), or
+pick it in the GUI. Deleting `qtpanda.ini` resets to these defaults.
+`QTPANDA_SETTINGS=<file.ini>` points the GUI at another settings file.
 
 ## Using the Software
 
@@ -90,13 +100,34 @@ Details: `docs/replay-usability-guide.md` and
 
 The firmware is an Arduino sketch: open
 `software/firmware/arduinosrc/main/main.ino` in the Arduino IDE and flash it
-to the Teensy 4.1 (board: `teensy:avr:teensy41`).
+to the Teensy 4.1 (board: `teensy:avr:teensy41`). The current version is
+**FW 5.9** (reports `QTPANDA-FW 5.9 … MOTQ` to `VERS`; motor moves no longer
+stop scan lines or the raw tap). It needs the Arduino `Stepper` library
+(bundled with the Arduino IDE) on the library path.
+
+**After every flash, check the control-loop rate.** The firmware boots at
+25 kHz (40 µs per tick); the GUI is meant to set 100 kHz when it opens the
+port. On 2026-12-17 that did not take effect after a reflash: the loop ran at
+25 kHz until it was set by hand, and the images were half as good. Since then
+the GUI checks it itself: about 1.5 s after opening the port it reads the rate
+back (`DIAG`), resends `SETD` once if it is wrong, and otherwise shows
+"WARNING: control loop runs at 25 kHz" on the status line and in the journal
+(journal notes "port open: SETD …" and "control rate verified …"). Tested on
+the emulator; the cause on hardware is not yet established.
 
 ## Testing without hardware
 
 `python main.py --port EMU` runs the whole app against a software firmware
 emulator (`software/pc/qtpanda/emulator/`) — handy for development with no
 bench attached.
+
+Test suite (needs `requirements-dev.txt`; runs offscreen, writes only to the
+gitignored `tests/_tmp/`, never to your settings or data):
+
+```bash
+cd software/pc/qtpanda
+QT_QPA_PLATFORM=offscreen python -m pytest -q tests     # Windows PowerShell: $env:QT_QPA_PLATFORM="offscreen"
+```
 
 ## More
 

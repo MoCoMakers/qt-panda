@@ -57,9 +57,10 @@ def test_drop_detection(tmp_path):
 def test_drop_detection_across_wrap(tmp_path):
     fl = frame_logger.FrameLogger(log_dir=str(tmp_path))
     fl.start()
-    # wrap at 8 lines: ...6,7,0,1  then jump 1 -> 4 (2,3 dropped)
+    # the firmware wraps its line counter at pixels per line: 8-px lines
+    # ...6,7,0,1 then jump 1 -> 4 (2,3 dropped)
     for line in (5, 6, 7, 0, 1, 4):
-        z, e = _mk_frame(line)
+        z, e = _mk_frame(line, ppl=8)
         fl.on_line(line, z, e)
     fl.stop()
     assert fl._wrap == 8

@@ -166,3 +166,31 @@ Related:
    - `analysis/sim/loop_sim.py`;
    - `scan_paths.py` (path versions).
 3. Re-run the back-test (`backtest_sep24.py`) and the ladder (`ladder.py`), and record the changes in `SIMULATION.md`.
+
+## 9 · System-identification evidence (2026-10-24, append)
+
+Source: `software/pc/qtpanda/analysis/sysid/SYSID_RESULTS.md` (scripts and JSON in the same folder).
+
+| Model | New evidence | Status change |
+|---|---|---|
+| Sample (§1, §7) | **Corrected 2026-10-24 (D49): the loaded sample is Au(111) (operator); calibration uses it.** The study's original entry, kept for the record: the sample is 24-karat gold leaf on a nickel-plated NdFeB magnet, in air, unannealed (sample-prep note 25). Herringbone and atomic lattice are not expected; monatomic steps on (111) facets are plausible. | substrate fact; calibration features to be taken from a reference sample |
+| Feedback loop (§3) | Exact on real data: ΔZ = spp·KIGA/65536 · mean error between pixels, R² = 0.998 on every CC recording; Oct 22 spp = 19.1 (ISR 100.5 kHz); Kp = 0 | **measured** (was "validated on statistics") |
+| Sep 24 lag dome (OI-18) | = the integral of the recorded error (rebuilt Z matches real, r = 0.99999). Not a loop error: the driver is the saturated (lost/clipped) error | **resolved**: cause moved to the junction input |
+| Junction window (§1–§2) | Current measurable over ~3.1 Å (FW 5.6: offset floor 55 → clip 32,767) or ~3.6 Å (F4); far side only 0.07–1.35 Å depending on setpoint | **estimated** (κ assumed) |
+| Surface relief in simulation | Matching the real lost/clipped shares needs relief ≈ 2× the synthetic gold truth (~3.8 Å rms over 27 nm); identifiable only as relief × κ | **fitted** (degenerate with κ) |
+| κ / apparent barrier (§1) | Literature: ambient gold often shows 0.5–1 eV apparent barriers (water and adsorbate layers, mechanical interaction), i.e. κ ≈ 0.4–0.5 Å⁻¹, which would double every height | still **assumed**; I(z) needed |
+| 158.7 Hz Z vibration | ≤ 0.5 Å barely changes simulated current loss at real relief | constraint on its importance (not its source) |
+| Preamp f3dB (§2) | Identifiable from the trace/retrace shift in simulation (3× lower bandwidth = +14 px at 202 lines/s) | method; value still ≥ 6 kHz (PR1) |
+| ADC noise | No effect on any v1 observable at 4–8 counts | unidentifiable and unimportant |
+
+**Candidate new model components.** Relay-regime awareness (lost/clipped share as a first-class state); Z-regime transitions (rail, frozen) flagged per line; ambient junction (variable barrier, contamination); tip-change events.
+
+## 10 · Sample tilt (added 2026-10-24, D48)
+
+| Item | Value | Status | How to improve |
+|---|---|---|---|
+| Tilt of the sample plane relative to the scan plane | Oct 22: ~95 Z units per row and ~22 per column (raw 20-bit Z units per pixel), ~26,700 units across one sweep; Sep 24: ~22 per row, varying by area | **measured** (replay index v4, up/down pairs, tracking sweeps only) | convert with the Z calibration; confirm on a calibration sample; gate by the Z-state classifier |
+| Interaction with drift | tilt x stage drift velocity adds a steady Z ramp that looks like thermal Z drift; Z drift proper is separated with up/down pairs (opposite time direction across rows) | **model** | v2 ticks give exact time per row; a held-position test separates thermal Z from tilt x lateral drift |
+| Simulator | `PHYS["tilt_A_per_nm"]` (default (0, 0), so earlier results are unchanged) | implemented | set from the measured tilt once Z is calibrated |
+
+Expect it on almost every sample (operator). Anything that depends on the physical row identically in both sweep directions (Y nonlinearity, slow-axis hysteresis shape) is indistinguishable from tilt with these data.
