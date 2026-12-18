@@ -19,6 +19,10 @@ Why: the operator (2026-10-25): leaving the folder is a violation of their guida
 
 The claude memory folder is the one exception, because the harness sets it up for this purpose. A rule that needs a path outside the project, such as the user's global CLAUDE.md, also needs a yes first.
 
+## Archive every firmware version you flash
+
+Every flash gets an exact archive in `software/firmware/arduinosrc/versions/fw-X.Y/` (sketch + README with the `VERS` build stamp, flash time, commit, and a check against the compiled build). The rule and steps are in that folder's `README.md`. Why: 5.6–5.8 were flashed by Claude without archives (operator 2026-12-17: "you are not effectively versioning any more").
+
 ## No machine-specific paths in version control
 
 Committed files never contain absolute paths of one machine (user names, drive letters, home, temp or application-data folders). Instead:
