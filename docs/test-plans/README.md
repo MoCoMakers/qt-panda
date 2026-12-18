@@ -16,6 +16,7 @@ each open issue keeps a running status. Nothing here is executed without the ope
 | [scan-path-design.md](scan-path-design.md) | Experimental scan paths (rotated, cross-hatch, spirals, centre-return, rose): principles, reconstruction contract, timing audit, physics model, simulation plan |
 | [pre-bench-audit.md](pre-bench-audit.md) | What to check, simulate and investigate before the FW 5.7 bench day: firmware, PC and simulation risks, findings, recommended order |
 | [bench-validation-fw57.md](bench-validation-fw57.md) | Every rig-only check for FW 5.7 / pipeline v2, in run order, with status; follow-ups recorded while building |
+| [scan-runbooks/](scan-runbooks/README.md) | **Operations plan for the Mecca Pogo head**: human investigation, go/no-go handover, then Claude-run procedures ≤ 10 min each (settle watch, PID KI/KP ladders, up/down offset, setpoint/bias slices, line-rate ladder), flight rules and redlines; operator-led spring-back and I–z |
 | [RESUME.md](RESUME.md) | Where multi-session build work stands; read first when resuming |
 | [phantom-offset-handoff.md](phantom-offset-handoff.md) | Standalone handoff on the scan-time ADC offset: firmware pseudo-code, ADC data points, hypotheses, design questions |
 | [../stm-techniques-backlog.md](../stm-techniques-backlog.md) | Standard STM techniques to be aware of (drift, feedback, imaging, calibration, tip, scanning), with our status for each |

@@ -223,6 +223,11 @@ The contour-based 3D on Oct 22 depended on the slice level moving for uncontroll
 
 ---
 
+### OI-19 · GUI stalls of 5-7 s during scans · `open` (2026-11-05)
+1. **Evidence:** three times on 2026-11-05 (19:22:52, 19:24:35, 19:34:40 local; FW 5.7 on COM5, raster and cross-hatch at 10.28 Hz, 512 px), the copilot bridge's `/status` or `/frames/status` request got no answer for 5-7 s while a scan ran, and the next reading was ~70-80 lines later. No journal entry or `stm.log` error at those times; the firmware stayed connected and feedback held.
+2. **Why it matters:** a GUI thread that stops for seconds also stops reading the port; the firmware drops the rest of a frame after ~120 ms of no reads (OI-11), so raw capture and line delivery may lose data at those moments, and copilot actions time out.
+3. **Next:** log GUI-thread latency (a 100 ms heartbeat timer that journals any gap over 1 s, with what was running); compare with `dropped_lines`/DIAG around the gaps; suspects: the repaint and autolevel paths at sweep boundaries, the screenshot grab, security software (OI-11).
+
 ## 3 · Test sequences (bench)
 
 Each: safety checks, procedure, measurement, decision. Record results in place.
@@ -317,7 +322,7 @@ Same capture with the data folder's real-time scanning relaxed, or capture redir
 | I-6 | Verify `docs/stm-techniques-backlog.md` against primary sources; add references | queued |
 | I-7 | Audit auto colour levels in live raster and replay: algorithm, per-frame vs shared, how they change what dark means | queued |
 | I-8 | ADC overrange behaviour: what the LTC2326-16 outputs when overranged (datasheet + T1/T2 data); revisit the 0 → 32767 substitution | in progress: substitution impact measured (OI-2.6) |
-| I-9 | Why raw capture records no blocks during scanning (file open, blocks only while halted); fix so the 100 kHz tap covers scans | queued |
+| I-9 | Why raw capture records no blocks during scanning (file open, blocks only while halted); fix so the 100 kHz tap covers scans | **fixed in code 2026-12-11 (D78)**: the scan reader's raw blocks were never connected to the raw logger. Verified on the firmware emulator at 12.5 kHz; **not yet verified on the bench**, and 100 kHz throughput during a scan is untested |
 | I-10 | Standardise the display convention (dark = valley) in live raster, replay and reports (OI-4) | live + replay built 2026-10-23; report v2 uses it; v1 left as stored values (reference) |
 | I-11 | Drift-registered replay mode: v2's line-by-line registration in the viewer (feature stays put, A/B compare the same sample patch) | proposed |
 | I-12 | Scan-path library, reconstruction contract and simulator (OI-17 steps 1–2) | designed |

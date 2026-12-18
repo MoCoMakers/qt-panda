@@ -110,3 +110,19 @@ Source for V6.14-V6.15: `software/pc/qtpanda/analysis/revalidation/REVALIDATION.
 | F-2 | Docker research-harness emulator (`stm_emulator.py`) does not speak FW 5.7 | step 2 | open (optional) |
 | F-3 | analysis scripts with hand-rolled `.frames` parsers (`analysis/oct22/ki_ladder.py`, `ladder_analysis.py`) read 'F' only | plan risks | done (audit P7): both read through `frame_logger.read_frames` |
 | F-4 | Archive FW 5.7 under `software/firmware/arduinosrc/versions/fw-5.7/` once it passes V2-V5 | convention | open |
+
+## 8 · FW 5.8 and the observer frame (added 2026-11-05)
+
+Source: `docs/reviews/2026-11-05-orientation-audit/AUDIT.md`, decisions D69-D74. **Gate:** the scan panel offers rotation + cross-hatch only on firmware reporting `XORD`; V8.3-V8.5 pass before any rotated or cross-hatch scan is used for data. Flash with the GUI port closed (operator).
+
+| # | Check | How | Expected | Status |
+|---|---|---|---|---|
+| V8.1 | Identity | Flash FW 5.8; GUI opens the port (VERS) | `QTPANDA-FW 5.8`, a BUILD stamp, caps include `XORD`; the next recording's sidecar `firmware` field holds it | open |
+| V8.2 | Power-on bias (D68) | Power-cycle, then GSTS | bias DAC 32331 (+40 mV) | open |
+| V8.3 | Cross-hatch order | Halted: `PDMP` frame 1 with `SROT` 30 deg and `SSEQ 1` | bit-identical to `scan_paths.ticks(block, n, frame=1)` with sequence version 2 (the host test checks the same offline) | open |
+| V8.4 | Live view = observer frame | Raster 0 deg, then 90 deg, then cross-hatch 0 deg on the same area, CC engaged | the same features in the same place and the same orientation in all three; the label under the panels names what was undone; Compare Sweeps says which parity it measured | open |
+| V8.5 | Replay = live | Replay the three V8.4 recordings in the sweep player; export each as PNG, TIFF, GSF | the same orientation as live; GSF opens in Gwyddion at the right position (XOffset = corner) and size | open |
+| V8.6 | Clamp flag (D74) | Raster with an offset that pushes the window past the DAC edge (the GUI refuses rotated footprints that leave the range; use a raw XOFS from the console) | the lines that clamped carry flag 0x10; the replay label counts them | open |
+| V8.7 | Offset jump flag (D74) | `RAMP 0`, then change XOFS while scanning | the line with the jump carries 0x08 | open |
+| V8.8 | Restart on geometry change (D72) | While scanning: change the line rate, then drag the red box to a new size | each causes one HALT, apply, RUN and a new recording; offsets dragged alone keep scanning | open |
+| V8.9 | Physical orientation (Q-g) | Tip retracted; large X offset step, then Y; watch from above | record which way +X and +Y DAC move the tip; set `observer.HARDWARE_MAP` and mark it verified | open |
